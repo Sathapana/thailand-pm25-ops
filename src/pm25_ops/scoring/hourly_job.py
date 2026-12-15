@@ -416,10 +416,15 @@ def latest_station_readings(
     configured = {
         (city, sid) for city, cfg in station_cfg.cities.items() for sid in cfg.air4thai
     }
+    is_configured = pd.Series(
+        [(c, s) in configured for c, s in zip(raw["city_id"], raw["station_id"], strict=True)],
+        index=raw.index,
+        dtype=bool,
+    )
     raw = raw[
         (raw["timestamp_utc"] > as_of_utc - pd.Timedelta(hours=hours))
         & (raw["timestamp_utc"] <= as_of_utc)
-        & [(c, s) in configured for c, s in zip(raw["city_id"], raw["station_id"], strict=True)]
+        & is_configured
     ].copy()
     raw["_prio"] = (raw["source"] != "air4thai").astype(int)
     raw = raw.sort_values(["city_id", "station_id", "timestamp_utc", "_prio"]).drop_duplicates(
