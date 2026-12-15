@@ -139,3 +139,52 @@ def test_load_ledger_data_reads_station_observations(tmp_path: Path) -> None:
     data = load_ledger_data(tmp_path, hf_dataset_repo="")
     assert data["is_demo"] is False
     assert data["observations"]["pm2_5"].tolist() == [33.0]
+
+
+def test_hf_ledgers_refresh_on_each_load_and_never_shadow_local(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    import app.dashboard as dash
+
+    version = {"y": 30.0, "online": True}
+
+    def fake_download(repo: str, cache_dir: Path, timeout_sec: float = 10.0) -> bool:
+        if not version["online"]:
+            return False
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _ledger().assign(y_pred=version["y"]).to_parquet(cache_dir / "predictions.parquet", index=False)
+        return True
+
+    monkeypatch.setattr(dash, "_download_hf_ledgers", fake_download)
+    empty_local, cache = tmp_path / "local", tmp_path / "hf"
+
+    first = load_ledger_data(empty_local, hf_dataset_repo="u/data", hf_cache_dir=cache)
+    version["y"] = 41.0
+    second = load_ledger_data(empty_local, hf_dataset_repo="u/data", hf_cache_dir=cache)
+    version["online"] = False
+    offline = load_ledger_data(empty_local, hf_dataset_repo="u/data", hf_cache_dir=cache)
+
+    assert first["predictions"]["y_pred"].iloc[0] == 30.0
+    assert second["predictions"]["y_pred"].iloc[0] == 41.0  # fresh data, not the first download
+    assert offline["is_demo"] is False and offline["predictions"]["y_pred"].iloc[0] == 41.0
+    assert not empty_local.exists()  # downloads never land in the local ledger dir
+
+    empty_local.mkdir()
+    _ledger().assign(y_pred=7.0).to_parquet(empty_local / "predictions.parquet", index=False)
+    version["online"] = True
+    local = load_ledger_data(empty_local, hf_dataset_repo="u/data", hf_cache_dir=cache)
+    assert local["predictions"]["y_pred"].iloc[0] == 7.0
+
+
+def test_dashboard_imports_when_not_run_from_repo_root(tmp_path: Path) -> None:
+    """`streamlit run app/dashboard.py` on Streamlit Cloud puts only app/ on sys.path."""
+    import subprocess
+    import sys
+
+    app_dir = Path(__file__).resolve().parents[1] / "app"
+    code = (
+        "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+        f"sys.path.insert(0, {str(app_dir)!r}); "
+        "import dashboard; from app.content import tr; print('ok')"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-500:]
+    assert out.stdout.strip().endswith("ok")
