@@ -162,7 +162,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.observabili
 
 1. **Streamlit Community Cloud (Interactive Dashboard — Free, Zero CC)**:
    - Push this repository to GitHub and deploy directly at [share.streamlit.io](https://share.streamlit.io/) with **Main file path** set to `app/dashboard.py`.
-   - Root `requirements.txt` and `.streamlit/config.toml` are preconfigured to install `pm25_ops`, `streamlit`, and `plotly` automatically.
+   - Root `requirements.txt` holds only what the dashboard imports (`streamlit`, `plotly`, `pandas`, `numpy`, `pyarrow`). The dashboard reads Parquet ledgers and never imports `pm25_ops`, so the training stack (mlflow, LightGBM, scikit-learn, FastAPI, DuckDB) is not installed. That cuts a cold install from 119 packages / 712 MB / 86 s to 35 / 333 MB / 30 s (uv, clean venv), which speeds up redeploys and waking from sleep. A test keeps the file in step with the dashboard's imports. For training or serving, use `pip install -e .`.
    - Optionally add `HF_DATASET_REPO = "<org>/<dataset>"` in Streamlit Cloud **App Settings -> Secrets** to hydrate live hourly Parquet ledgers synced by `.github/workflows/hourly_score.yml`.
 
 2. **GitHub Pages & Hugging Face `SDK: Static` (Always-On Static HTML — Free, Zero CC)**:

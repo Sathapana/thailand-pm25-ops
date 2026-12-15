@@ -826,7 +826,7 @@ def _render_timeline_chart(
         height=430,
         plot_bgcolor="#ffffff",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _render_accuracy_chart(st: Any, plot_df: pd.DataFrame, *, lang: str) -> None:
@@ -877,7 +877,7 @@ def _render_accuracy_chart(st: Any, plot_df: pd.DataFrame, *, lang: str) -> None
         height=400,
         plot_bgcolor="#ffffff",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _format_nested_metrics_df(mapping: dict[str, Any], key_col: str) -> pd.DataFrame:
@@ -1048,7 +1048,7 @@ def main() -> None:
                 time=[format_local_time(t, lang) for t in curve["target_time_utc"]],
                 level=[classify_pm25(v)[lang] for v in curve["y_pred"]],
             )[["time", "y_pred", "lower", "upper", "level", "horizon_h"]].round(1)
-            st.dataframe(table, use_container_width=True, hide_index=True)
+            st.dataframe(table, width="stretch", hide_index=True)
 
     # ---- Detail tabs -------------------------------------------------------------------
     tab_acc, tab_how, tab_ops = st.tabs([tr("tab_accuracy", lang), tr("tab_how", lang), tr("tab_ops", lang)])
@@ -1116,7 +1116,7 @@ def _render_ops_tab(
     for h in (6, 24):
         k = compute_dashboard_kpis(reconciled_df, city_id=city, horizon_h=h, window_days=7)
         rows.append({"horizon": f"+{h}h", **k})
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
     st.metric(
         "Open-Meteo daily quota",
         f"{quota_pct:.2f}%",
@@ -1153,11 +1153,11 @@ def _render_ops_tab(
         with c1:
             st.markdown("**Covariate drift (PSI / Wasserstein)**")
             if cov:
-                st.dataframe(_format_nested_metrics_df(cov, "feature"), use_container_width=True, hide_index=True)
+                st.dataframe(_format_nested_metrics_df(cov, "feature"), width="stretch", hide_index=True)
         with c2:
             st.markdown("**Regime-stratified residuals**")
             if reg:
-                st.dataframe(_format_nested_metrics_df(reg, "regime"), use_container_width=True, hide_index=True)
+                st.dataframe(_format_nested_metrics_df(reg, "regime"), width="stretch", hide_index=True)
         if drift_data.get("html"):
             with st.expander("Evidently report"):
                 st.components.v1.html(drift_data["html"], height=650, scrolling=True)
@@ -1167,7 +1167,7 @@ def _render_ops_tab(
     if city_alerts.empty:
         st.caption("No alert episodes for this city in the ledger window.")
     else:
-        st.dataframe(city_alerts, use_container_width=True, hide_index=True)
+        st.dataframe(city_alerts, width="stretch", hide_index=True)
 
     st.subheader("Human-in-the-loop incident log")
     hitl_df = _load_hitl_incidents(ledger_dir, report_dir)
@@ -1177,7 +1177,7 @@ def _render_ops_tab(
             " policy_shock, upstream_cams_artifact)."
         )
     else:
-        st.dataframe(hitl_df, use_container_width=True, hide_index=True)
+        st.dataframe(hitl_df, width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":

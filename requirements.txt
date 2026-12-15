@@ -1,5 +1,10 @@
-# Dependencies for Streamlit Community Cloud (share.streamlit.io)
-# Installs the local pm25_ops package alongside Streamlit + Plotly.
-streamlit>=1.38.0
+# Dependencies for the Streamlit dashboard (app/dashboard.py) on Streamlit Community Cloud
+# and the dev container. Only what the dashboard imports: it reads Parquet ledgers and never
+# imports pm25_ops, so the training/serving stack (mlflow, lightgbm, scikit-learn, fastapi,
+# duckdb, ...) is not installed here. That stack comes from `pip install -e .` (pyproject.toml).
+# tests/test_dashboard_story.py checks that this file covers every dashboard import.
+streamlit>=1.51.0  # width="stretch" on plotly_chart and dataframe
 plotly>=5.24.0
--e .
+pandas>=2.2.0
+numpy>=1.26.0
+pyarrow>=16.0.0
