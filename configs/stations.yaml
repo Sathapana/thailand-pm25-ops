@@ -20,6 +20,21 @@ aggregation: median
 min_stations: 1
 max_valid_ugm3: 1000.0
 
+# Monitor display names (from the Air4Thai station list), shown on the dashboard.
+station_names:
+  "02t": "Bansomdejchaopraya Rajabhat University, Thon Buri"
+  "52t": "Thonburi Power Sub-Station"
+  "50t": "Chulalongkorn Hospital, Pathum Wan"
+  "59t": "Government Public Relations Dept., Phaya Thai"
+  "54t": "National Housing Authority Din Daeng"
+  "12t": "Nonsi Witthaya School, Yannawa"
+  "36t": "Yupparaj Wittayalai School"
+  "35t": "City Hall, Chiang Mai"
+  "46t": "Water Resources Regional Office"
+  "44t": "Hat Yai Municipality"
+  "30t": "Rayong Provincial Stadium"
+  "74t": "Government Complex, Rayong"
+
 cities:
   bangkok:
     air4thai:

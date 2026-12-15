@@ -337,3 +337,41 @@ remote months with smaller ones. Tables: station PM2.5, CAMS air quality, weathe
 hotspots and issued predictions. The dataset card lists row counts, coverage and source
 attribution. Pushing needs the `HF_TOKEN` repository secret (a write token); pulling and the
 Streamlit dashboard do not.
+
+### 7. Explainability: why this forecast, and where the numbers come from (`pm25_ops.modeling.explain`)
+
+Each hourly run explains the newest +6 h and +24 h forecast of every city and writes the
+result to `data/ledgers/explanations.parquet`. The breakdown is exact and additive:
+`base_value + sum(contribution) == y_pred`.
+
+| Model serving | How the contributions are computed |
+|---|---|
+| Ridge | `coef × (x − training mean) / scale`; base = intercept (the forecast under average training conditions). This is the exact SHAP value of a linear model. |
+| LightGBM | TreeSHAP from LightGBM itself (`pred_contrib=True`), so no extra dependency. A CAMS-residual model adds the CAMS forecast as a `cams_anchor` term. |
+| Persistence / raw CAMS | The model passes one input straight through, so that input is the whole forecast. |
+| CAMS + persistence fallback | Fixed weights × values (the weights are shared with the blend itself). |
+
+Each input maps to a driver group: recent measurements, CAMS, weather, fires and air-mass
+origin, CAMS haze/combustion gases, and season/time/traffic. Inputs the champion does not use
+(for example fire features for a model trained before FIRMS history existed) are still recorded
+with `in_model = False`, so the dashboard can show current conditions without implying they
+moved the forecast. `station_readings.parquet` holds the last 72 h of each configured
+monitor, with names from `configs/stations.yaml`.
+
+The dashboard turns these files into two tabs:
+
+- **Why this forecast?** A waterfall from the baseline (gray) through each driver group
+  (orange pushes the forecast up, green pulls it down) to the forecast (blue). It comes with
+  plain-language sentences naming the strongest inputs and their values, and a table of every
+  input. Calendar sin/cos pairs are folded into the real target month, weekday and hour.
+- **Where the numbers come from:**
+  - **The measured value.** The city value is the median of the Air4Thai stations that
+    reported in that hour. A bar per station shows each reading and the median, and the
+    tab lists stations that did not report.
+  - **Conditions behind it.** Indicator cards cover fires within 200 km and upwind, where the
+    air was 24 h ago, ventilation (mixing height and wind), rain, traffic and combustion gases,
+    and regional haze. Each card shows the model's contribution from exactly its own inputs,
+    or says the current model does not use them.
+
+Contributions describe what the model relied on, not proven physical causes. The dashboard
+says this in both languages.

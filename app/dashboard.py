@@ -231,16 +231,102 @@ def build_demo_ledgers(hours: int = 168) -> dict[str, Any]:
     }
 
     observations_df = _normalize_utc_columns(pd.DataFrame(observation_rows), ("timestamp_utc",))
+    explanations_df, station_readings_df = _demo_explanations(predictions_df, observations_df, now_utc)
 
     return {
         "reconciled": reconciled_df,
         "predictions": predictions_df,
         "alerts": alerts_df,
         "observations": observations_df,
+        "explanations": explanations_df,
+        "station_readings": station_readings_df,
         "quota_status": quota_status,
         "is_demo": True,
         "source": "demo",
     }
+
+
+_DEMO_INPUTS: tuple[tuple[str, str, float, float], ...] = (
+    # feature, group, value, contribution weight (scaled per city/horizon)
+    ("pm2_5_current", "recent_pm", 0.0, 0.40),
+    ("pm2_5_roll_mean_24h", "recent_pm", 0.0, 0.15),
+    ("cams_pm2_5_forecast", "cams", 0.0, 0.20),
+    ("boundary_layer_height", "weather", 420.0, 0.12),
+    ("wind_speed_10m", "weather", 4.0, 0.05),
+    ("relative_humidity_2m", "weather", 78.0, -0.04),
+    ("precipitation", "weather", 0.0, 0.0),
+    ("month_bkk_sin", "time", -0.5, 0.10),
+    ("is_rush_hour_target", "time", 1.0, 0.03),
+    ("cams_no2_current", "composition", 38.0, 0.02),
+    ("cams_co_current", "composition", 640.0, 0.01),
+    ("cams_aod_current", "composition", 0.62, 0.04),
+    ("cams_dust_current", "composition", 3.0, 0.0),
+    ("fire_count_200km_24h", "fires", 140.0, 0.06),
+    ("fire_upwind_count_200km_24h", "fires", 35.0, 0.04),
+    ("traj_dx_km_24h", "fires", 180.0, 0.0),
+    ("traj_dy_km_24h", "fires", 260.0, 0.0),
+    ("traj_fire_count_48h", "fires", 85.0, 0.02),
+)
+
+
+def _demo_explanations(
+    predictions_df: pd.DataFrame, observations_df: pd.DataFrame, now_utc: datetime
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Simulated explanation and per-station ledgers so demo mode shows every tab."""
+    expl_rows: list[dict[str, Any]] = []
+    for (city, horizon), grp in predictions_df.groupby(["city_id", "horizon_h"]):
+        latest = grp[grp["forecast_issue_time_utc"] == grp["forecast_issue_time_utc"].max()].iloc[0]
+        y = float(latest["y_pred"])
+        base = 0.55 * y
+        weights = np.array([w for *_, w in _DEMO_INPUTS])
+        contrib = weights / weights.sum() * (y - base)
+        for (feature, group, value, _), c in zip(_DEMO_INPUTS, contrib, strict=True):
+            if feature in {"pm2_5_current", "pm2_5_roll_mean_24h"}:
+                value = y * 0.9
+            elif feature == "cams_pm2_5_forecast":
+                value = float(latest["cams_pm2_5_forecast"])
+            expl_rows.append(
+                {
+                    "city_id": city,
+                    "forecast_issue_time_utc": latest["forecast_issue_time_utc"],
+                    "target_time_utc": latest["target_time_utc"],
+                    "horizon_h": int(horizon),
+                    "model_name": "ridge@demo",
+                    "feature": feature,
+                    "group": group,
+                    "feature_value": value,
+                    "imputed": False,
+                    "contribution": float(c),
+                    "base_value": base,
+                    "y_pred": y,
+                    "in_model": True,
+                }
+            )
+    station_rows: list[dict[str, Any]] = []
+    demo_stations = {
+        "bangkok": [("50t", "Chulalongkorn Hospital, Pathum Wan", 1.15), ("54t", "National Housing Authority Din Daeng", 1.0),
+                    ("59t", "Government Public Relations Dept., Phaya Thai", 0.85), ("12t", "Nonsi Witthaya School, Yannawa", None)],
+        "chiang_mai": [("36t", "Yupparaj Wittayalai School", 0.95), ("35t", "City Hall, Chiang Mai", 1.05)],
+    }
+    for city, stations in demo_stations.items():
+        obs = observations_df[observations_df["city_id"] == city].tail(24)
+        for _, ob in obs.iterrows():
+            for sid, name, factor in stations:
+                station_rows.append(
+                    {
+                        "city_id": city,
+                        "station_id": sid,
+                        "station_name": name,
+                        "source": "air4thai",
+                        "timestamp_utc": ob["timestamp_utc"],
+                        "pm2_5": float(ob["pm2_5"]) * factor if factor is not None else np.nan,
+                    }
+                )
+    explanations = _normalize_utc_columns(
+        pd.DataFrame(expl_rows), ("forecast_issue_time_utc", "target_time_utc")
+    )
+    readings = _normalize_utc_columns(pd.DataFrame(station_rows), ("timestamp_utc",))
+    return explanations, readings
 
 
 def _download_hf_ledgers(hf_dataset_repo: str, cache_dir: Path, timeout_sec: float = 10.0) -> bool:
@@ -260,6 +346,8 @@ def _download_hf_ledgers(hf_dataset_repo: str, cache_dir: Path, timeout_sec: flo
         "predictions.parquet",
         "alerts.parquet",
         "station_target.parquet",
+        "station_readings.parquet",
+        "explanations.parquet",
         "quota_status.json",
     ):
         url = f"{base_url}/{filename}"
@@ -310,6 +398,8 @@ def load_ledger_data(
     predictions_path = ledger_path / "predictions.parquet"
     alerts_path = ledger_path / "alerts.parquet"
     observations_path = ledger_path / "station_target.parquet"
+    explanations_path = ledger_path / "explanations.parquet"
+    station_readings_path = ledger_path / "station_readings.parquet"
     quota_path = ledger_path / "quota_status.json"
 
     try:
@@ -325,6 +415,17 @@ def load_ledger_data(
         )
     except Exception:
         return build_demo_ledgers()
+    # Optional ledgers: a bad or missing file only hides its section.
+    optional: dict[str, pd.DataFrame] = {}
+    for key, path, cols in (
+        ("explanations", explanations_path, ("forecast_issue_time_utc", "target_time_utc")),
+        ("station_readings", station_readings_path, ("timestamp_utc",)),
+    ):
+        try:
+            frame = pd.read_parquet(path) if path.exists() else pd.DataFrame()
+        except Exception:
+            frame = pd.DataFrame()
+        optional[key] = _normalize_utc_columns(frame, cols)
 
     if reconciled_df.empty and predictions_df.empty:
         return build_demo_ledgers()
@@ -352,6 +453,8 @@ def load_ledger_data(
         "predictions": predictions_df,
         "alerts": alerts_df,
         "observations": observations_df,
+        "explanations": optional["explanations"],
+        "station_readings": optional["station_readings"],
         "quota_status": quota_status,
         "is_demo": False,
         "source": str(ledger_path),
@@ -893,6 +996,453 @@ def _format_nested_metrics_df(mapping: dict[str, Any], key_col: str) -> pd.DataF
     return pd.DataFrame(rows)
 
 
+# ---- Explainability ----------------------------------------------------------------------
+
+COLOR_UP = "#d9622b"     # pushes PM2.5 up
+COLOR_DOWN = "#2f9e6e"   # pulls PM2.5 down
+_COMPASS_TH = {
+    "N": "เหนือ", "NE": "ตะวันออกเฉียงเหนือ", "E": "ตะวันออก", "SE": "ตะวันออกเฉียงใต้",
+    "S": "ใต้", "SW": "ตะวันตกเฉียงใต้", "W": "ตะวันตก", "NW": "ตะวันตกเฉียงเหนือ",
+}
+_COMPASS_EN = {
+    "N": "the north", "NE": "the northeast", "E": "the east", "SE": "the southeast",
+    "S": "the south", "SW": "the southwest", "W": "the west", "NW": "the northwest",
+}
+
+
+def latest_explanation(explanations: pd.DataFrame, city_id: str, horizon_h: int) -> pd.DataFrame:
+    """Explanation rows of the newest explained forecast for one city and horizon."""
+    if explanations is None or explanations.empty:
+        return pd.DataFrame()
+    df = explanations[(explanations["city_id"] == city_id) & (explanations["horizon_h"] == int(horizon_h))]
+    if df.empty:
+        return df
+    newest = df["forecast_issue_time_utc"].max()
+    df = df[df["forecast_issue_time_utc"] == newest].copy()
+    if "in_model" not in df.columns:
+        df["in_model"] = True
+    return _merge_calendar_cycles(df.reset_index(drop=True))
+
+
+_CYCLE_VALUE = {
+    "hour_bkk": lambda t: float(t.hour),
+    "dow_bkk": lambda t: float(t.dayofweek),
+    "month_bkk": lambda t: float(t.month),
+}
+
+
+def _merge_calendar_cycles(expl: pd.DataFrame) -> pd.DataFrame:
+    """Fold ``X_sin`` + ``X_cos`` rows into one ``X`` row holding the target hour/weekday/month.
+
+    The model sees each calendar cycle as a sin/cos pair, which is unreadable; their effects
+    add up, and the value shown is the forecast's target time in Bangkok.
+    """
+    if expl.empty:
+        return expl
+    target = pd.Timestamp(expl["target_time_utc"].iloc[0]).tz_convert(BKK_TZ)
+    keep = expl
+    merged: list[dict[str, Any]] = []
+    for cycle, value_of in _CYCLE_VALUE.items():
+        pair = expl[expl["feature"].isin([f"{cycle}_sin", f"{cycle}_cos"])]
+        if pair.empty:
+            continue
+        keep = keep.drop(index=pair.index)
+        for in_model, part in pair.groupby("in_model"):
+            row = part.iloc[0].to_dict()
+            row.update(feature=cycle, feature_value=value_of(target), imputed=bool(part["imputed"].any()),
+                       contribution=float(part["contribution"].sum()), in_model=bool(in_model))
+            merged.append(row)
+    if not merged:
+        return expl
+    return pd.concat([keep, pd.DataFrame(merged)], ignore_index=True)
+
+
+def explanation_groups(expl: pd.DataFrame) -> pd.DataFrame:
+    """Contribution per driver group (model inputs only), largest absolute effect first.
+
+    The ``clip_at_zero`` adjustment is kept as its own row (group ``clip``).
+    """
+    if expl.empty:
+        return pd.DataFrame(columns=["group", "contribution"])
+    used = expl[expl["in_model"].astype(bool)].copy()
+    used.loc[used["feature"] == "clip_at_zero", "group"] = "clip"
+    out = used.groupby("group", as_index=False)["contribution"].sum()
+    out = out[out["contribution"].abs() > 1e-9]
+    return out.reindex(out["contribution"].abs().sort_values(ascending=False).index).reset_index(drop=True)
+
+
+def top_features(expl: pd.DataFrame, group: str, n: int = 2) -> pd.DataFrame:
+    """The ``n`` model inputs with the largest absolute effect inside ``group``."""
+    if expl.empty:
+        return expl
+    g = expl[(expl["group"] == group) & expl["in_model"].astype(bool)]
+    return g.reindex(g["contribution"].abs().sort_values(ascending=False).index).head(n)
+
+
+def format_feature_value(name: str, value: Any, lang: str = "th") -> str:
+    """Readable value of a model input (``-`` when missing)."""
+    from app.content import feature_label
+
+    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+        return "-"
+    v = float(value)
+    if name == "month_bkk":
+        return _TH_MONTHS[int(v) - 1] if lang == "th" else pd.Timestamp(2000, int(v), 1).strftime("%B")
+    if name == "hour_bkk":
+        return f"{int(v):02d}:00" + (" น." if lang == "th" else "")
+    if name == "dow_bkk":
+        days = ("จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์") if lang == "th" else (
+            "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+        return days[int(v)]
+    if name.startswith(("is_",)):
+        return ("ใช่" if v >= 0.5 else "ไม่ใช่") if lang == "th" else ("yes" if v >= 0.5 else "no")
+    if name.endswith(("_sin", "_cos")):
+        return f"{v:+.2f}"
+    unit = feature_label(name, lang)[1]
+    digits = 2 if name == "cams_aod_current" else (0 if abs(v) >= 100 else 1)
+    return f"{v:,.{digits}f} {unit}".strip()
+
+
+def driver_summary(expl: pd.DataFrame, lang: str = "th", top: int = 2) -> list[str]:
+    """Short ``"label (+x.x)"`` strings for the strongest driver groups."""
+    from app.content import GROUP_LABELS
+
+    groups = explanation_groups(expl)
+    groups = groups[groups["group"] != "clip"].head(top)
+    return [
+        f"{GROUP_LABELS.get(g, GROUP_LABELS['other'])[lang]} ({c:+.1f})"
+        for g, c in zip(groups["group"], groups["contribution"], strict=True)
+    ]
+
+
+def driver_sentences(expl: pd.DataFrame, lang: str = "th", top: int = 3) -> list[str]:
+    """Plain-language sentences for the strongest driver groups."""
+    from app.content import GROUP_LABELS, feature_label, tr
+
+    out: list[str] = []
+    groups = explanation_groups(expl)
+    for g, c in zip(groups["group"], groups["contribution"], strict=True):
+        if g == "clip" or len(out) >= top:
+            continue
+        feats = top_features(expl, g)
+        detail = ""
+        if not feats.empty:
+            items = ", ".join(
+                f"{feature_label(f, lang)[0]} = {format_feature_value(f, v, lang)}"
+                for f, v in zip(feats["feature"], feats["feature_value"], strict=True)
+            )
+            detail = tr("why_detail", lang, features=items)
+        out.append(
+            tr(
+                "why_sentence",
+                lang,
+                group=GROUP_LABELS.get(g, GROUP_LABELS["other"])[lang],
+                direction=tr("why_up" if c >= 0 else "why_down", lang),
+                amount=float(c),
+                detail=detail,
+            )
+        )
+    return out
+
+
+def station_snapshot(readings: pd.DataFrame, city_id: str) -> dict[str, Any] | None:
+    """Newest hour with at least one station reading: per-station values and their median."""
+    if readings is None or readings.empty:
+        return None
+    df = readings[readings["city_id"] == city_id]
+    if df.empty:
+        return None
+    reported = df[df["pm2_5"].notna()]
+    if reported.empty:
+        return None
+    ts = reported["timestamp_utc"].max()
+    hour = df[df["timestamp_utc"] == ts]
+    names = df.drop_duplicates("station_id", keep="last").set_index("station_id")["station_name"]
+    values = hour.set_index("station_id")["pm2_5"]
+    table = pd.DataFrame({"station_id": names.index, "station_name": names.to_numpy()})
+    table["station_name"] = [n or sid for n, sid in zip(table["station_name"], table["station_id"], strict=True)]
+    table["pm2_5"] = table["station_id"].map(values).astype(float)
+    reporting = table[table["pm2_5"].notna()].sort_values("pm2_5", ascending=False)
+    return {
+        "timestamp_utc": ts,
+        "stations": reporting.reset_index(drop=True),
+        "missing": table[table["pm2_5"].isna()]["station_name"].tolist(),
+        "median": float(reporting["pm2_5"].median()),
+        "n_reporting": int(len(reporting)),
+        "n_total": int(len(table)),
+    }
+
+
+def _trajectory_origin(dx: float | None, dy: float | None) -> dict[str, Any] | None:
+    if dx is None or dy is None or not (math.isfinite(dx) and math.isfinite(dy)):
+        return None
+    bearing = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
+    compass = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")[int(((bearing + 22.5) % 360) // 45)]
+    return {"distance_km": math.hypot(dx, dy), "compass": compass}
+
+
+def condition_indicators(expl: pd.DataFrame, lang: str = "th") -> list[dict[str, Any]]:
+    """Conditions behind the current PM2.5 level, from the inputs of the newest forecast.
+
+    Each item: ``title``, ``value``, ``note``, ``effect`` (summed model contribution of
+    exactly the inputs behind that item, or ``None`` when the model uses none of them) and
+    ``in_model``.
+    """
+    from app.content import tr
+
+    if expl.empty:
+        return []
+    vals = dict(zip(expl["feature"], expl["feature_value"].astype(float), strict=False))
+    used = expl[expl["in_model"].astype(bool)]
+
+    def val(name: str) -> float | None:
+        v = vals.get(name)
+        return float(v) if v is not None and math.isfinite(v) else None
+
+    def item(title: str, value: str, note: str, features: set[str]) -> dict[str, Any]:
+        mine = used[used["feature"].isin(features)]
+        in_model = not mine.empty
+        # round first: avoid showing "-0.0"
+        effect = round(float(mine["contribution"].sum()), 1) + 0.0 if in_model else None
+        return {"title": title, "value": value, "note": note, "effect": effect, "in_model": in_model}
+
+    out: list[dict[str, Any]] = []
+    fires, upwind = val("fire_count_200km_24h"), val("fire_upwind_count_200km_24h")
+    fire_feats = {f for f in vals if f.startswith(("fire_", "traj_"))}
+    if fires is not None:
+        if fires >= 50 or (upwind or 0) >= 20:
+            note = "ind_fires_high"
+        elif fires >= 1:
+            note = "ind_fires_low"
+        else:
+            note = "ind_fires_none"
+        out.append(item(tr("ind_fires", lang), tr("ind_fires_value", lang, n=fires, up=upwind or 0),
+                        tr(note, lang), fire_feats))
+    origin = _trajectory_origin(val("traj_dx_km_24h"), val("traj_dy_km_24h"))
+    if origin is not None:
+        if origin["distance_km"] < 50:
+            note = tr("ind_airmass_calm", lang)
+            value = "-"
+        else:
+            compass = (_COMPASS_TH if lang == "th" else _COMPASS_EN)[origin["compass"]]
+            value = tr("ind_airmass_value", lang, dir=compass, km=origin["distance_km"])
+            path_fires = val("traj_fire_count_48h")
+            note = tr("ind_airmass_fires", lang, n=path_fires) if path_fires is not None else ""
+        out.append(item(tr("ind_airmass", lang), value, note, fire_feats))
+    blh, wind = val("boundary_layer_height"), val("wind_speed_10m")
+    if blh is not None and wind is not None:
+        poor = blh < 500 or wind < 5
+        out.append(item(tr("ind_mixing", lang), tr("ind_mixing_value", lang, blh=blh, wind=wind),
+                        tr("ind_mixing_poor" if poor else "ind_mixing_good", lang),
+                        {"boundary_layer_height", "wind_speed_10m", "wind_u", "wind_v", "wind_direction_10m"}))
+    rain = val("precipitation")
+    if rain is not None:
+        out.append(item(tr("ind_rain", lang), tr("ind_rain_value", lang, mm=rain),
+                        tr("ind_rain_wet" if rain >= 0.2 else "ind_rain_dry", lang), {"precipitation"}))
+    no2, co = val("cams_no2_current"), val("cams_co_current")
+    rush = val("is_rush_hour_target")
+    if no2 is not None and co is not None:
+        note = tr("ind_traffic_rush" if (rush or 0) >= 0.5 else "ind_traffic_calm", lang)
+        out.append(item(tr("ind_traffic", lang), tr("ind_traffic_value", lang, no2=no2, co=co), note,
+                        {"cams_no2_current", "cams_co_current", "is_rush_hour_target", "is_working_day_target"}))
+    aod, dust = val("cams_aod_current"), val("cams_dust_current")
+    if aod is not None:
+        out.append(item(tr("ind_regional", lang), tr("ind_regional_value", lang, aod=aod, dust=dust or 0),
+                        tr("ind_regional_high" if aod >= 0.5 else "ind_regional_low", lang),
+                        {"cams_aod_current", "cams_dust_current"}))
+    return out
+
+
+def _model_kind_note(model_name: str) -> str:
+    name = (model_name or "").split("@")[0]
+    if "fallback" in name:
+        return "why_model_fallback"
+    if name.startswith("lgbm"):
+        return "why_model_lightgbm"
+    if name in {"persistence", "seasonal_naive_24h", "raw_cams"}:
+        return "why_model_column"
+    return "why_model_ridge"
+
+
+def waterfall_steps(expl: pd.DataFrame) -> pd.DataFrame:
+    """Bars of the explanation chart: baseline, one step per driver group, forecast.
+
+    Columns ``key`` (``baseline``/``forecast``/group), ``start``, ``end``, ``delta``. Each step
+    starts where the previous one ended, so the last step ends exactly at the forecast.
+    """
+    base = float(expl["base_value"].iloc[0])
+    rows = [{"key": "baseline", "start": 0.0, "end": base, "delta": base}]
+    level = base
+    groups = explanation_groups(expl)
+    for g, c in zip(groups["group"], groups["contribution"], strict=True):
+        rows.append({"key": g, "start": level, "end": level + float(c), "delta": float(c)})
+        level += float(c)
+    rows.append({"key": "forecast", "start": 0.0, "end": float(expl["y_pred"].iloc[0]), "delta": float(expl["y_pred"].iloc[0])})
+    return pd.DataFrame(rows)
+
+
+def _render_waterfall(st: Any, expl: pd.DataFrame, *, lang: str) -> None:
+    import plotly.graph_objects as go
+
+    from app.content import GROUP_LABELS, feature_label, tr
+
+    steps = waterfall_steps(expl)
+    labels, colors, hovers, texts = [], [], [], []
+    for key, delta in zip(steps["key"], steps["delta"], strict=True):
+        if key == "baseline":
+            labels.append(tr("why_baseline", lang))
+            colors.append(COLOR_CAMS)
+            texts.append(f"{delta:.1f}")
+            hovers.append(f"{delta:.1f} µg/m³")
+        elif key == "forecast":
+            labels.append(tr("why_forecast", lang))
+            colors.append(COLOR_FORECAST)
+            texts.append(f"{delta:.1f}")
+            hovers.append(f"{delta:.1f} µg/m³")
+        else:
+            labels.append(tr("why_clip", lang) if key == "clip" else GROUP_LABELS.get(key, GROUP_LABELS["other"])[lang])
+            colors.append(COLOR_UP if delta >= 0 else COLOR_DOWN)
+            texts.append(f"{delta:+.1f}")
+            feats = top_features(expl, key, n=3)
+            hovers.append(
+                "<br>".join(
+                    f"{feature_label(f, lang)[0]}: {format_feature_value(f, v, lang)} → {c:+.1f}"
+                    for f, v, c in zip(feats["feature"], feats["feature_value"], feats["contribution"], strict=True)
+                )
+                or f"{delta:+.1f}"
+            )
+    lo = steps[["start", "end"]].min(axis=1)
+    width = (steps["end"] - steps["start"]).abs()
+    fig = go.Figure(
+        go.Bar(
+            y=labels,
+            x=width,
+            base=lo,
+            orientation="h",
+            marker={"color": colors, "line": {"color": "#ffffff", "width": 1}},
+            text=texts,
+            textposition="outside",
+            cliponaxis=False,
+            customdata=hovers,
+            hovertemplate="%{customdata}<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        height=90 + 42 * len(labels),
+        margin={"l": 10, "r": 50, "t": 10, "b": 30},
+        yaxis={"autorange": "reversed"},
+        xaxis={"title": "PM2.5 (µg/m³)", "gridcolor": "#eeeeee", "zeroline": False, "rangemode": "tozero"},
+        plot_bgcolor="#ffffff",
+        showlegend=False,
+    )
+    st.plotly_chart(fig, width="stretch")
+
+
+def _render_why_tab(st: Any, explanations: pd.DataFrame, city: str, *, lang: str) -> None:
+    from app.content import GROUP_LABELS, feature_label, tr
+
+    st.markdown(tr("why_intro", lang))
+    horizon = st.radio(tr("horizon", lang), options=[6, 24], horizontal=True, key="why_horizon",
+                       format_func=lambda h: f"+{h} " + ("ชม." if lang == "th" else "h"))
+    expl = latest_explanation(explanations, city, horizon)
+    if expl.empty:
+        st.info(tr("why_none", lang))
+        return
+    lead = f"+{horizon} " + ("ชม." if lang == "th" else "h")
+    st.markdown("#### " + tr("why_headline", lang, value=float(expl["y_pred"].iloc[0]),
+                             time=format_local_time(expl["target_time_utc"].iloc[0], lang), lead=lead))
+    for sentence in driver_sentences(expl, lang):
+        st.markdown("- " + sentence)
+    _render_waterfall(st, expl, lang=lang)
+    st.caption(tr(_model_kind_note(str(expl["model_name"].iloc[0])), lang))
+    with st.expander(tr("why_table_toggle", lang)):
+        used = expl[expl["in_model"].astype(bool)]
+        used = used.reindex(used["contribution"].abs().sort_values(ascending=False).index)
+        table = pd.DataFrame(
+            {
+                tr("why_col_input", lang): [feature_label(f, lang)[0] for f in used["feature"]],
+                tr("why_col_value", lang): [
+                    tr("why_imputed", lang) if imp else format_feature_value(f, v, lang)
+                    for f, v, imp in zip(used["feature"], used["feature_value"], used["imputed"].astype(bool), strict=True)
+                ],
+                tr("why_col_effect", lang): used["contribution"].round(2).to_numpy(),
+                tr("why_col_group", lang): [GROUP_LABELS.get(g, GROUP_LABELS["other"])[lang] for g in used["group"]],
+            }
+        )
+        st.dataframe(table, width="stretch", hide_index=True)
+    st.caption(tr("why_caveat", lang))
+
+
+def _render_station_chart(st: Any, snap: dict[str, Any], *, lang: str) -> None:
+    import plotly.graph_objects as go
+
+    from app.content import classify_pm25, tr
+
+    stations = snap["stations"]
+    fig = go.Figure(
+        go.Bar(
+            x=stations["pm2_5"],
+            y=stations["station_name"],
+            orientation="h",
+            marker={"color": [classify_pm25(v)["color"] for v in stations["pm2_5"]], "line": {"color": "#ffffff", "width": 2}},
+            text=[f"{v:.0f}" for v in stations["pm2_5"]],
+            textposition="outside",
+            hovertemplate="%{y}: %{x:.1f} µg/m³<extra></extra>",
+        )
+    )
+    fig.add_vline(x=snap["median"], line={"color": COLOR_ACTUAL, "dash": "dash", "width": 2},
+                  annotation_text=f"{tr('src_median', lang)} {snap['median']:.0f}", annotation_position="top")
+    fig.update_layout(
+        height=110 + 38 * len(stations),
+        margin={"l": 10, "r": 40, "t": 30, "b": 30},
+        yaxis={"autorange": "reversed"},
+        xaxis={"title": "PM2.5 (µg/m³)", "gridcolor": "#eeeeee", "rangemode": "tozero"},
+        plot_bgcolor="#ffffff",
+        showlegend=False,
+    )
+    st.plotly_chart(fig, width="stretch")
+
+
+def _render_source_tab(st: Any, data: dict[str, Any], city: str, *, lang: str) -> None:
+    import html as _html
+
+    from app.content import tr
+
+    st.markdown("#### " + tr("src_measured_title", lang))
+    snap = station_snapshot(data.get("station_readings", pd.DataFrame()), city)
+    if snap is None:
+        st.info(tr("src_no_stations", lang))
+    else:
+        st.markdown(tr("src_measured_body", lang, value=snap["median"],
+                       time=format_local_time(snap["timestamp_utc"], lang),
+                       n=snap["n_reporting"], total=snap["n_total"]))
+        _render_station_chart(st, snap, lang=lang)
+        if snap["missing"]:
+            st.caption(tr("src_not_reporting", lang, names=", ".join(snap["missing"])))
+
+    st.markdown("#### " + tr("src_drivers_title", lang))
+    expl = latest_explanation(data.get("explanations", pd.DataFrame()), city, 6)
+    if expl.empty:
+        st.info(tr("why_none", lang))
+        return
+    st.caption(tr("src_drivers_intro", lang, time=format_local_time(expl["forecast_issue_time_utc"].iloc[0], lang)))
+    items = condition_indicators(expl, lang)
+    cols = st.columns(3)
+    for i, it in enumerate(items):
+        if it["in_model"] and it["effect"] is not None:
+            color = COLOR_UP if it["effect"] >= 0 else COLOR_DOWN
+            effect = f'<div class="pm-sub" style="color:{color};font-weight:600">{_html.escape(tr("src_effect", lang, amount=it["effect"]))}</div>'
+        else:
+            effect = f'<div class="pm-sub">{_html.escape(tr("src_not_in_model", lang))}</div>'
+        cols[i % 3].markdown(
+            f'<div class="pm-card" style="margin-bottom:12px"><div class="pm-label">{_html.escape(it["title"])}</div>'
+            f'<div style="font-size:1.15rem;font-weight:600;margin:2px 0 4px 0">{_html.escape(it["value"])}</div>'
+            f'<div class="pm-sub" style="color:#333">{_html.escape(it["note"])}</div>{effect}</div>',
+            unsafe_allow_html=True,
+        )
+    st.caption(tr("src_caveat", lang))
+
+
 _CARD_CSS = """
 <style>
 .pm-card {border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px 16px; background: #ffffff; height: 100%;}
@@ -1033,6 +1583,11 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
+    explanations_df: pd.DataFrame = data.get("explanations", pd.DataFrame())
+    summary = driver_summary(latest_explanation(explanations_df, city, 24), lang)
+    if summary:
+        st.caption(tr("why_summary_line", lang, h=24, items=", ".join(summary)))
+
     st.subheader(tr("chart_title", lang))
     _render_timeline_chart(st, observed, curve, lang=lang)
     st.caption(tr("chart_caption", lang) + " " + tr("level_note", lang))
@@ -1051,7 +1606,15 @@ def main() -> None:
             st.dataframe(table, width="stretch", hide_index=True)
 
     # ---- Detail tabs -------------------------------------------------------------------
-    tab_acc, tab_how, tab_ops = st.tabs([tr("tab_accuracy", lang), tr("tab_how", lang), tr("tab_ops", lang)])
+    tab_why, tab_src, tab_acc, tab_how, tab_ops = st.tabs(
+        [tr("tab_why", lang), tr("tab_source", lang), tr("tab_accuracy", lang), tr("tab_how", lang), tr("tab_ops", lang)]
+    )
+
+    with tab_why:
+        _render_why_tab(st, explanations_df, city, lang=lang)
+
+    with tab_src:
+        _render_source_tab(st, data, city, lang=lang)
 
     with tab_acc:
         st.markdown(tr("acc_intro", lang))

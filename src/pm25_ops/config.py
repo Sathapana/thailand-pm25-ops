@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -150,6 +150,8 @@ class StationTargetConfig:
     aggregation: str = "median"
     min_stations: int = 1
     max_valid_ugm3: float = 1000.0
+    # Display names of monitors (station_id -> name), shown on the dashboard.
+    station_names: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.aggregation not in {"median", "mean"}:
@@ -188,6 +190,7 @@ def load_station_targets(path: str | Path | None = None) -> StationTargetConfig:
         aggregation=str(raw.get("aggregation", "median")),
         min_stations=int(raw.get("min_stations", 1)),
         max_valid_ugm3=float(raw.get("max_valid_ugm3", 1000.0)),
+        station_names={str(k): str(v) for k, v in (raw.get("station_names") or {}).items()},
     )
 
 
