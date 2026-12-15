@@ -113,6 +113,11 @@ def load_cities(path: str | Path | None = None) -> dict[str, CityConfig]:
     return cities
 
 
+def active_city_ids(path: str | Path | None = None) -> list[str]:
+    """IDs of the cities marked ``active: true`` in ``cities.yaml``, in file order."""
+    return [city_id for city_id, city in load_cities(path).items() if city.active]
+
+
 def load_thresholds(path: str | Path | None = None) -> ThresholdConfig:
     """Load PM2.5 health thresholds, hysteresis settings, and drift gates."""
     resolved = _resolve_config_path("thresholds.yaml", path)
@@ -201,6 +206,7 @@ __all__ = [
     "CityStations",
     "StationTargetConfig",
     "ThresholdConfig",
+    "active_city_ids",
     "load_cities",
     "load_station_targets",
     "load_thresholds",

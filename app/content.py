@@ -83,10 +83,35 @@ PM25_LEVELS: tuple[dict[str, Any], ...] = (
     },
 )
 
+# Cities in dropdown order: Bangkok, then north to south. An unknown ID falls back to
+# its title-cased form and sorts last.
+CITY_NAMES: dict[str, dict[str, str]] = {
+    "bangkok": {"th": "กรุงเทพฯ", "en": "Bangkok"},
+    "chiang_mai": {"th": "เชียงใหม่", "en": "Chiang Mai"},
+    "chiang_rai": {"th": "เชียงราย", "en": "Chiang Rai"},
+    "nan": {"th": "น่าน", "en": "Nan"},
+    "khon_kaen": {"th": "ขอนแก่น", "en": "Khon Kaen"},
+    "rayong": {"th": "ระยอง", "en": "Rayong"},
+    "hat_yai": {"th": "หาดใหญ่", "en": "Hat Yai"},
+}
+
+
+def city_name(city_id: str, lang: str = "en") -> str:
+    """Display name of a city in ``lang``."""
+    names = CITY_NAMES.get(city_id)
+    return names[lang] if names else city_id.replace("_", " ").title()
+
+
+def order_cities(city_ids: list[str] | set[str]) -> list[str]:
+    """Known cities in ``CITY_NAMES`` order, then unknown ones alphabetically."""
+    known = [c for c in CITY_NAMES if c in city_ids]
+    return known + sorted(set(city_ids) - set(known))
+
+
 TEXT: dict[str, dict[str, str]] = {
     "page_title": {
-        "th": "พยากรณ์ฝุ่น PM2.5 รายชั่วโมง กรุงเทพฯ และเชียงใหม่",
-        "en": "Hourly PM2.5 Forecast for Bangkok and Chiang Mai",
+        "th": "พยากรณ์ฝุ่น PM2.5 รายชั่วโมง เมืองหลักทั่วไทย",
+        "en": "Hourly PM2.5 Forecast for Thai Cities",
     },
     "tagline": {
         "th": (
@@ -616,4 +641,15 @@ def classify_pm25(value: float | None) -> dict[str, Any] | None:
     return PM25_LEVELS[-1]
 
 
-__all__ = ["GROUP_LABELS", "LANGUAGES", "PM25_LEVELS", "TEXT", "classify_pm25", "feature_label", "tr"]
+__all__ = [
+    "CITY_NAMES",
+    "GROUP_LABELS",
+    "LANGUAGES",
+    "PM25_LEVELS",
+    "TEXT",
+    "city_name",
+    "classify_pm25",
+    "feature_label",
+    "order_cities",
+    "tr",
+]

@@ -18,16 +18,14 @@ from pm25_ops.modeling.golden_events import (
 from pm25_ops.modeling.multicity import main as multicity_main
 
 
-def test_load_cities_level2_active_flags() -> None:
+def test_load_cities_levels_and_active_fleet() -> None:
     cities = load_cities()
-    assert cities["bangkok"].active is True
-    assert cities["chiang_mai"].active is True
-    assert cities["khon_kaen"].active is False
-    assert cities["hat_yai"].active is False
-    assert cities["rayong"].active is False
-
-    active_ids = {cid for cid, cfg in cities.items() if cfg.active}
-    assert active_ids == {"bangkok", "chiang_mai"}
+    assert cities["bangkok"].level == 1 and cities["chiang_mai"].level == 2
+    assert {cid for cid, cfg in cities.items() if cfg.level == 3} == {
+        "chiang_rai", "nan", "khon_kaen", "hat_yai", "rayong"
+    }
+    # The Level 3 fleet is live: every configured city is served.
+    assert all(cfg.active for cfg in cities.values())
 
 
 def test_all_eight_golden_events_registered_with_exact_dates_and_cities() -> None:

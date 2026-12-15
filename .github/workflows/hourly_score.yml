@@ -59,14 +59,12 @@ jobs:
         run: |
           if [ "$SYNTHETIC_SMOKE" = "true" ]; then
             python -m pm25_ops.scoring.hourly_job \
-              --cities bangkok chiang_mai \
               --horizons 6 24 \
               --duckdb-path data/pm25_ops.duckdb \
               --ledger-dir data/ledgers \
               --synthetic-smoke
           else
             python -m pm25_ops.scoring.hourly_job \
-              --cities bangkok chiang_mai \
               --horizons 6 24 \
               --duckdb-path data/pm25_ops.duckdb \
               --ledger-dir data/ledgers

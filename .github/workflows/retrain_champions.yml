@@ -46,10 +46,13 @@ jobs:
         run: python -m pm25_ops.storage.hf_history pull --db-path data/pm25_ops.duckdb
 
       - name: Build per-city training datasets
+        # Every city marked active in configs/cities.yaml. A city without history yet (just
+        # added, before the backfill workflow ran) gets a warning and keeps the fallback.
         run: |
-          for city in bangkok chiang_mai; do
+          for city in $(python -c "from pm25_ops.config import active_city_ids; print(' '.join(active_city_ids()))"); do
             python -m pm25_ops.ingestion.stations build-dataset \
-              --city "$city" --db-path data/pm25_ops.duckdb --output-dir data/processed
+              --city "$city" --db-path data/pm25_ops.duckdb --output-dir data/processed \
+              || echo "::warning::$city: no training rows yet; run the backfill workflow first."
           done
 
       - name: Start from the published champions
@@ -62,7 +65,7 @@ jobs:
       - name: Train champions (lowest CV MAE among all servable models)
         run: |
           python -m pm25_ops.modeling.hub_registry train \
-            --cities bangkok chiang_mai --horizons 6 24 \
+            --horizons 6 24 --skip-missing \
             --data-dir data/processed --model-dir artifacts/models
 
       - name: Upload trained models for inspection

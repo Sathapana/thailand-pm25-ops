@@ -30,6 +30,8 @@ station_names:
   "12t": "Nonsi Witthaya School, Yannawa"
   "36t": "Yupparaj Wittayalai School"
   "35t": "City Hall, Chiang Mai"
+  "57t": "Natural Resources and Environment Office, Chiang Rai"
+  "67t": "Municipality Office, Nan"
   "46t": "Water Resources Regional Office"
   "44t": "Hat Yai Municipality"
   "30t": "Rayong Provincial Stadium"
@@ -52,6 +54,16 @@ cities:
       - "35t"   # City Hall, Chiang Mai (6.0 km)
     openaq_location_ids: []
 
+  chiang_rai:
+    air4thai:
+      - "57t"   # Natural Resources and Environment Office, Chiang Rai (1.8 km)
+    openaq_location_ids: []
+
+  nan:
+    air4thai:
+      - "67t"   # Municipality Office, Nan (1.5 km)
+    openaq_location_ids: []
+
   khon_kaen:
     air4thai:
       - "46t"   # Water Resources Regional Office (1.9 km)
@@ -65,5 +77,5 @@ cities:
   rayong:
     air4thai:
       - "30t"   # Rayong Provincial Stadium (5.1 km)
-      - "74t"   # Government Complex, Rayong (11.3 km)
+      - "74t"   # Government Complex, Rayong (11.3 km; silent since 2026-11-11 when checked)
     openaq_location_ids: []

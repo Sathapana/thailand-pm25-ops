@@ -1,6 +1,6 @@
 # Bangkok & Multi-City Hourly PM2.5 Forecast & Drift Observability Ops
 
-CPU-only, zero-credit-card MLOps pipeline that forecasts hourly ambient $\text{PM}_{2.5}$ ($\mu\text{g/m}^3$) at **`+6h`** and **`+24h`** horizons across Thailand — starting with a reproducible **Level 1 Bangkok** vertical slice and designed to scale to **Chiang Mai** (Level 2) and a **5-city fleet** (Level 3).
+CPU-only, zero-credit-card MLOps pipeline that forecasts hourly ambient $\text{PM}_{2.5}$ ($\mu\text{g/m}^3$) at **`+6h`** and **`+24h`** horizons across Thailand — starting with a reproducible **Level 1 Bangkok** vertical slice then **Chiang Mai** (Level 2), and now serving a **7-city fleet** (Level 3): Bangkok, Chiang Mai, Chiang Rai, Nan, Khon Kaen, Hat Yai and Rayong.
 
 See [`framing-dossier.md`](./framing-dossier.md) for the complete technical framing, data compliance matrix, benchmark ladder, Golden Reference Events, and Level 1–3 ADRs.
 
@@ -375,3 +375,34 @@ The dashboard turns these files into two tabs:
 
 Contributions describe what the model relied on, not proven physical causes. The dashboard
 says this in both languages.
+
+### 8. The City Fleet: Adding a City
+
+`configs/cities.yaml` is the single switch: every city marked `active: true` is scored by the
+hourly job, retrained by the weekly workflow and listed on the dashboard. No workflow names
+cities. The fleet now covers seven cities, at 3.36 % of the Open-Meteo daily cap (`research/quota_check.py`
+asserts the active fleet stays under 20 %):
+
+| City | Why it is in the fleet | Air4Thai monitors |
+|---|---|---|
+| Bangkok, Chiang Mai | Original Level 1–2 cities | 6, 2 |
+| Chiang Rai, Nan | Northern burning season; transboundary smoke from Myanmar and Laos | 57t, 67t |
+| Khon Kaen | Northeast; sugarcane and rice-straw burning | 46t |
+| Rayong | Eastern Seaboard industry (Map Ta Phut) | 30t, 74t |
+| Hat Yai | South; peat-fire haze from Sumatra and Borneo | 44t |
+
+To add a city:
+
+1. Add it to `configs/cities.yaml` with `active: true`, and its Air4Thai `GROUND` monitors (with
+   display names) to `configs/stations.yaml`. `tests/test_cities.py` fails until both exist.
+2. Add its Thai and English names to `CITY_NAMES` in `app/content.py`.
+3. After merging, run the **Backfill City History** workflow (Actions → Run workflow) with the
+   new city IDs. It adds two years of CAMS and weather history plus the ~75 days that Air4Thai
+   keeps to the Hugging Face Dataset. It shares the hourly job's concurrency group, so the two
+   never push over each other.
+
+Until the weekly retraining has at least three weeks of station readings for a new city, that
+city is served by the CAMS + persistence fallback, and its explanations say so. A city with a
+single monitor (Chiang Rai, Nan, Khon Kaen, Hat Yai) is only as current as that monitor: when
+it reports late, that city's newest forecast is older than the others.
+
