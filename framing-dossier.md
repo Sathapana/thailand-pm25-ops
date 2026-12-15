@@ -7,17 +7,17 @@
 ## 1. Executive Framing
 
 - **Track & Difficulty**: `MLOps & Production Deployment (Observability & Live Dashboard Focus)` — `05-06/10`
-- **Operational Objective**: Build a reproducible, CPU-friendly, end-to-end MLOps system that forecasts hourly ambient $\text{PM}_{2.5}$ ($\mu\text{g/m}^3$) at **`+6h`** and **`+24h`** horizons across Thailand (starting with **Bangkok** in Level 1, expanding to **Bangkok + Chiang Mai** in Level 2, and configurable to **5 cities**), serves predictions through a containerized **FastAPI** service, reconciles delayed realized actuals automatically on an hourly schedule, and continuously monitors **live Prediction-vs-Actual performance, peak-episode safety, and covariate vs. residual drift** on a publicly accessible dashboard.
+- **Operational Objective**: Build a reproducible, CPU-friendly, end-to-end MLOps system that forecasts hourly ambient $\text{PM}_{2.5}$ ($\mu\text{g/m}^3$) at **`+6h`** and **`+24h`** horizons across Thailand — starting with **Bangkok** in Level 1, expanding to **Bangkok + Chiang Mai** in Level 2, and now serving an active **7-city fleet** in Level 3 (**Bangkok, Chiang Mai, Chiang Rai, Nan, Khon Kaen, Hat Yai, Rayong**) against measured Thai PCD ground-station medians (ADR-4). The system serves predictions via a containerized **FastAPI** service and hourly **GitHub Actions** jobs, reconciles delayed station actuals automatically, retrains pickle-free champions weekly to **Hugging Face Hub**, and monitors **live Prediction-vs-Actual performance, additive forecast explanations, peak-episode safety, and dual-gate drift** on public zero-CC dashboards.
 - **Target Operational SLAs**:
   - **Inference Latency**: FastAPI `POST /predict` **`p95 < 250 ms`** locally (`< 500 ms` on free CPU container).
   - **Pipeline Freshness & Runtime**: Hourly GitHub Actions ingestion + scoring job completes in **`< 3 min`** with **`<= 15 min`** data freshness lag after the top of the hour.
   - **Data Contract Integrity**: **`0`** Pandera schema violations persisted into feature or prediction stores.
-  - **API Quota Safety**: Steady-state Open-Meteo usage strictly **`< 20%`** of the `10,000` weighted calls/day free cap (`0.96%` for 2 cities; `2.40%` for 5 cities).
+  - **API Quota Safety**: Steady-state Open-Meteo usage strictly **`< 20%`** of the `10,000` weighted calls/day free cap (`0.96%` for 2 cities; `2.40%` for 5 cities; **`3.36%`** for the active **7-city** fleet).
   - **Forecast Value Gate**: Deployed models must beat **Persistence**, **24h Seasonal Naive**, and **Open-Meteo raw CAMS Global** ($SS_{\text{CAMS}} > 0$) overall with non-degradation on hazardous episodes (`PM2.5 > 37.5 µg/m³` and `> 55.4 µg/m³`).
 - **Free-Access & Open-Source Guarantee**:
-  - **100% Free-Access / Open Data (Zero Credit Cards)**: Primary live & historical feeds use keyless **Open-Meteo APIs** (`FREE_API_NO_CC`, CC BY 4.0 non-commercial), offline **`python-holidays`** (`OPEN_DATA`, `MIT`), and optional Level 3 ground-truth calibration via **OpenAQ API v3** (`FREE_API_NO_CC`, free email key), **OpenAQ AWS Open Data Archive** (`OPEN_DATA`, `--no-sign-request`), and **Air4Thai PCD Thailand** (`OPEN_DATA`, keyless).
+  - **100% Free-Access / Open Data (Zero Credit Cards)**: Primary live & historical feeds use keyless **Open-Meteo APIs** (`FREE_API_NO_CC`, CC BY 4.0 non-commercial), **Air4Thai PCD Thailand** (`OPEN_DATA`, keyless ground-station target), **OpenAQ AWS Open Data Archive** (`OPEN_DATA`, `--no-sign-request`) / **OpenAQ API v3** (`FREE_API_NO_CC`, free email key), **NASA FIRMS** (`OPEN_DATA`, keyless rolling 7-day live feeds / free `MAP_KEY` backfill), and offline **`python-holidays`** (`OPEN_DATA`, `MIT`).
   - **100% Open-Access Literature**: Every foundational textbook, paper, and engineering guide is openly readable (`OPEN_ACCESS`: FPP3, Google Rules of ML, Google Cloud MLOps, NeurIPS/arXiv/PMC/official docs; zero paywalled links).
-  - **100% Permissive OSI Core Stack + Local-First / Zero-CC Deployment**: Runs locally on CPU via Python + Docker Compose, with automated hourly scoring/CI/CT on **GitHub Actions** and zero-CC public dashboard hosting on **Hugging Face Spaces (Docker SDK, port `7860`)**. All core libraries use permissive OSI licenses (`MIT`, `BSD-3-Clause`, `Apache-2.0`); optional local-only **`Grafana`** (`AGPL-3.0-only`) is strictly isolated in an opt-in local compose profile.
+  - **100% Permissive OSI Core Stack + Local-First / Zero-CC Deployment (2026 Policy-Compliant)**: Runs locally on CPU via Python + Docker Compose, with automated hourly scoring, weekly champion retraining, and CI/CT on **GitHub Actions**, persistent monthly Parquet history & pickle-free champion artifacts on **Hugging Face Dataset & Model Hub**, and zero-CC public dashboard hosting on **Streamlit Community Cloud** (interactive 5-tab bilingual UI) plus **GitHub Pages & Hugging Face Spaces (`SDK: Static`)** *(note: HF `SDK: Docker` Spaces became PRO-only in 2026; `docker/Dockerfile.space` is retained for self-hosted/PRO use)*. All core libraries use permissive OSI licenses (`MIT`, `BSD-3-Clause`, `Apache-2.0`); optional local-only **`Grafana`** (`AGPL-3.0-only`) is strictly isolated in an opt-in local compose profile.
 
 ---
 
@@ -44,12 +44,12 @@
 
 - **Level 1 Single-City Slice**: **Bangkok** (`13.7563°N, 100.5018°E`)
 - **Level 2 Core Pair (2 Cities)**: **Bangkok** + **Chiang Mai** (`18.7883°N, 98.9853°E`)
-- **Level 2–3 Scaling Fleet (+3 = 5 Cities)**: **Khon Kaen** (`16.4322°N, 102.8236°E`), **Hat Yai** (`7.0086°N, 100.4747°E`), **Rayong** (`12.6814°N, 101.2816°E`)
+- **Level 3 Active Fleet (7 Cities in `configs/cities.yaml`)**: **Bangkok**, **Chiang Mai**, **Chiang Rai** (`19.9105°N, 99.8406°E`), **Nan** (`18.7756°N, 100.7730°E`), **Khon Kaen** (`16.4322°N, 102.8236°E`), **Hat Yai** (`7.0086°N, 100.4747°E`), **Rayong** (`12.6814°N, 101.2816°E`)
 
 | Group | Exact Column / Variable Names | Units & Constraints (Pandera Contract) |
 | :--- | :--- | :--- |
 | **Lineage Keys** | `city_id`, `timestamp_utc`, `forecast_issue_time_utc`, `target_time_utc`, `horizon_h` | Strict UTC ISO-8601 (`timezone=UTC` in API params); `horizon_h in {6, 24}`; composite primary key `(city_id, forecast_issue_time_utc, target_time_utc, horizon_h)` |
-| **Air Quality (7 vars, `<= 10` weight floor)** | `pm2_5`, `pm10`, `carbon_monoxide`, `nitrogen_dioxide`, `ozone`, `us_aqi`, `european_aqi` | `pm2_5 >= 0`, `pm10 >= 0`, non-negative pollutants; null-rate guard per batch; `pm2_5` is target & lag source |
+| **Air Quality (9 vars, `<= 10` weight floor)** | `pm2_5`, `pm10`, `carbon_monoxide`, `nitrogen_dioxide`, `ozone`, `us_aqi`, `european_aqi`, `aerosol_optical_depth`, `dust` | `pm2_5 >= 0`, `pm10 >= 0`, non-negative pollutants/aerosols; null-rate guard per batch; CAMS `pm2_5` is covariate & `SS_CAMS` reference (station median is target `y` per ADR-4) |
 | **Meteorology (7 vars, `<= 10` weight floor)** | `temperature_2m`, `relative_humidity_2m`, `precipitation`, `wind_speed_10m`, `wind_direction_10m`, `boundary_layer_height`, `surface_pressure` | `0 <= relative_humidity_2m <= 100`, `precipitation >= 0`, `wind_speed_10m >= 0`, `0 <= wind_direction_10m <= 360`, `boundary_layer_height >= 0` (available under Additional Variables across Forecast, Historical Forecast & ERA5 Archive) |
 | **Calendar & Derived Features** | `is_th_holiday`, `hour_bkk_sin/cos`, `dow_bkk_sin/cos`, `doy_sin/cos`, `pm2_5_lag_{1,3,6,24,48,168}h`, `pm2_5_roll_mean_24h`, `wind_u`, `wind_v`, `cams_pm2_5_forecast` | Derived strictly from timestamps `<= forecast_issue_time_utc` (for lags) and target-hour weather/CAMS forecasts issued at `<= forecast_issue_time_utc` (zero future leakage) |
 
@@ -79,6 +79,7 @@ All calculations below are programmatically asserted in [`research/quota_check.p
 | :--- | :--- | :--- | :--- |
 | **Steady-State Hourly (2 Core Cities: Bangkok + Chiang Mai)** | `4.0`/hr, **`96`/day**, **`2,976`/31-day mo** | **`0.96%`** daily & monthly (`< 20%` gate) | Well inside `5,000/hr` and `10,000/day` limits |
 | **Steady-State Hourly (5 Cities: + Khon Kaen, Hat Yai, Rayong)** | `10.0`/hr, **`240`/day**, **`7,440`/31-day mo** | **`2.40%`** daily & monthly (`< 20%` gate) | Scales cleanly with zero quota risk |
+| **Steady-State Hourly (7 Active Cities: Full Fleet in `configs/cities.yaml`)** | `14.0`/hr, **`336`/day**, **`10,416`/31-day mo** | **`3.36%`** daily & monthly (`< 20%` gate) | Verified by `research/quota_check.py`; +5-city one-off backfill = `782` weighted calls (`< 50%` daily cap combined) |
 | **Optional L3 OpenAQ v3 Live (4 PCD Stations)** | `4` req/hr (2 stations/city) | **`0.20%`** of `2,000 req/hr` cap | Leaves >99% headroom |
 | **2-Year Backfill (2 Cities, 730d × 3 Streams, 8 Quarterly Chunks)** | **`312.86`** weighted calls (**`48`** HTTP reqs); **`408.86`** w/ same-day polling | **`4.09%`** of daily cap | **`35,040`** rows (`17,520`/city), `~1.15 MB` Parquet, `~12.03 MB` DuckDB |
 | **2-Year Backfill (5 Cities, 730d × 3 Streams, 8 Quarterly Chunks)** | **`782.14`** weighted calls (**`120`** HTTP reqs); **`1,022.14`** w/ same-day polling | **`10.22%`** of daily cap | **`87,600`** rows, `~2.86 MB` Parquet, `~30.08 MB` DuckDB |
@@ -185,7 +186,7 @@ Following [Google Cloud's MLOps maturity framework](https://cloud.google.com/arc
 #### ADR-4 (Ground-Truth Target: Station Median Replaces CAMS as `y`)
 - **Context**: Levels 1–3 trained and reconciled against Open-Meteo `pm2_5`, i.e. the CAMS 0.4° model value. Models therefore learned to reproduce CAMS, and live `SS_CAMS` compared CAMS forecasts with later CAMS values.
 - **Decision**: The target `y` is now the hourly median PM2.5 across Thai PCD reference monitors per city (`configs/stations.yaml`; Air4Thai `GROUND` stations only). Air4Thai's keyless history API (~75-day retention) is the primary feed. The keyless OpenAQ archive supplies multi-year history once location IDs are mapped, and Air4Thai takes priority wherever both cover an hour. CAMS remains a covariate (`cams_pm2_5_forecast` at the target hour, `cams_pm2_5_current`, causal station−CAMS bias) and the `SS_CAMS` reference. Gaps of 3 hours or less are interpolated for features only and never scored.
-- **Consequences & Trade-offs**: `SS_CAMS > 0` now means beating CAMS at predicting what monitors measure. Without OpenAQ IDs, training history is capped at about 75 days, so the 2-year benchmark depends on the archive mapping. Live station history does not yet accumulate beyond 10-day pulls in ephemeral CI runners. Air4Thai and OpenAQ hour-stamp conventions are not yet cross-checked against each other.
+- **Consequences & Trade-offs**: `SS_CAMS > 0` now means beating CAMS at predicting what monitors measure. Without OpenAQ IDs, training history is capped at about 75 days, so the 2-year benchmark depends on the archive mapping. Live station history originally did not accumulate beyond 10-day pulls in ephemeral CI runners *(superseded/resolved by **ADR-7** via persistent monthly Parquet history in a Hugging Face Dataset)*. Air4Thai and OpenAQ hour-stamp conventions are not yet cross-checked against each other.
 
 #### ADR-5 (Emission-Source Features: Fires, Back-Trajectory, Aerosol, Traffic Proxy)
 - **Context**: Risk #5 (GBDT extrapolation ceiling on burning-season peaks > 100 µg/m³) cannot be fixed by meteorology and lags alone. The model needs a signal for the emission source.
@@ -212,7 +213,8 @@ Following [Google Cloud's MLOps maturity framework](https://cloud.google.com/arc
 ```text
 MLOps-project-1/
 ├── configs/
-│   ├── cities.yaml                 # L1 Bangkok; L2 +Chiang Mai; L3 +Khon Kaen, Hat Yai, Rayong
+│   ├── cities.yaml                 # 7 active Thai cities (Bangkok, Chiang Mai, Chiang Rai, Nan, Khon Kaen, Hat Yai, Rayong)
+│   ├── stations.yaml               # Thai PCD Air4Thai GROUND reference monitors & OpenAQ location IDs
 │   └── thresholds.yaml             # 37.5 / 55.4 / 75.1 ug/m3, hysteresis (2h persist, 6h cooldown), drift gates
 ├── research/                       # Verified framing artifacts (do not break quota_check.py)
 │   ├── concept-charter.md
@@ -220,41 +222,61 @@ MLOps-project-1/
 │   ├── quota_check.py
 │   ├── sota-review.md
 │   └── methodology.md
+├── docs_th/                        # Thai translations of framing-dossier.md & research artifacts
 ├── src/pm25_ops/
+│   ├── config.py                   # YAML config loaders & active_city_ids() single source of truth
 │   ├── ingestion/
 │   │   ├── open_meteo.py           # Keyless httpx client, quarterly chunker, 1 req/s pacer, retry/backoff
-│   │   ├── openaq_air4thai.py      # Optional L3 OpenAQ v3 / S3 archive / Air4Thai (-1 -> NaN)
+│   │   ├── stations.py             # Air4Thai keyless history + OpenAQ S3 archive station median builder (ADR-4)
+│   │   ├── openaq_air4thai.py      # OpenAQ v3 / Air4Thai snapshot & -1 -> NaN coercion
+│   │   ├── firms.py                # NASA FIRMS keyless 7d live & MAP_KEY historical hotspot ingestion (ADR-5)
 │   │   └── schemas.py              # Pandera DataFrameModels (AQ, Weather, Predictions, Actuals)
 │   ├── storage/
-│   │   └── duckdb_store.py         # Idempotent UPSERTs, point-in-time joins, Parquet export/sync
+│   │   ├── duckdb_store.py         # Idempotent UPSERTs, point-in-time joins, Parquet export/sync
+│   │   └── hf_history.py           # Monthly Parquet pull/push persistence to Hugging Face Dataset (ADR-7)
 │   ├── features/
-│   │   └── pipeline.py             # Lags, cyclical BKK time, python-holidays("TH"), wind u/v, CAMS residual
+│   │   ├── pipeline.py             # Lags, cyclical BKK time, python-holidays("TH"), wind u/v, CAMS bias/residual
+│   │   └── fire.py                 # Radius/upwind fire counts, 48h back-trajectory, AOD/NO2/CO & traffic proxy
 │   ├── modeling/
 │   │   ├── baselines.py            # Persistence, 24h Seasonal Naive, raw CAMS Global, Ridge
-│   │   ├── train.py                # Expanding-window CV, LightGBM, MLflow Tracking + Registry aliases
-│   │   ├── conformal.py            # L3 EnbPI / ACI 80% & 90% prediction intervals
+│   │   ├── train.py                # Expanding-window CV, LightGBM, MLflow Tracking
+│   │   ├── multicity.py            # Global vs. per-city fleet LightGBM benchmark
+│   │   ├── conformal.py            # Split conformal + EnbPI / ACI 80% & 90% prediction intervals
+│   │   ├── continuous_train.py     # Dual-gate CT orchestrator + Golden Event validation
+│   │   ├── hub_registry.py         # Pickle-free champion CV selection, export & Hugging Face Hub push/pull (ADR-6)
+│   │   ├── registry.py             # Local MLflow Model Registry Champion / Challenger / rollback helpers
+│   │   ├── explain.py              # Exact additive forecast explanations (linear SHAP / TreeSHAP, ADR-8)
 │   │   └── golden_events.py        # Automated replay harness for all 8 dated Golden Reference Events
+│   ├── scoring/
+│   │   └── hourly_job.py           # Hourly ingestion, HF champion scoring, explanations, reconciliation & alerts
 │   ├── serving/
-│   │   └── api.py                  # FastAPI (/predict, /health, /metrics) + Pydantic schemas + MLflow loader
+│   │   └── api.py                  # FastAPI (/predict, /health, /metrics) + Pydantic schemas + model loader
 │   └── monitoring/
 │       ├── drift.py                # Evidently DataDriftPreset + RegressionPreset + dual-gate evaluator
-│       └── alerts.py               # Episode grouping, 2h persistence, 6h cooldown, HITL qualification log
+│       ├── alerts.py               # Episode grouping, 2h persistence, 6h cooldown
+│       └── hitl.py                 # DuckDB-backed human-in-the-loop incident qualification log
 ├── app/
-│   └── dashboard.py                # Public Streamlit UI (Pred vs Actual vs CAMS, KPIs, Evidently HTML tabs)
+│   ├── dashboard.py                # Public 5-tab bilingual Streamlit UI (Streamlit Community Cloud & local)
+│   ├── content.py                  # Thai/English copy, city names, health advice & driver labels
+│   └── build_static.py             # Zero-dependency Static HTML + inline SVG builder (GH Pages & HF Static)
 ├── docker/
 │   ├── Dockerfile.api              # Lean CPU Python 3.11 + FastAPI/Uvicorn
-│   ├── Dockerfile.space            # Hugging Face Spaces Docker SDK (port 7860, Streamlit + Parquet sync)
-│   ├── docker-compose.yml          # Local L1/L2 stack: api + mlflow + streamlit
+│   ├── Dockerfile.space            # Retained for self-hosted Docker or HF PRO Spaces (port 7860)
+│   ├── docker-compose.yml          # Local stack: mlflow + api + streamlit
 │   └── docker-compose.observability.yml  # Opt-in local-only: Prometheus (Apache-2.0) + Grafana (AGPL-3.0-only)
 ├── .github/workflows/
-│   ├── ci.yml                      # Ruff/pytest + Pandera + FastAPI contract + quota_check.py
-│   ├── hourly_score.yml            # Cron (hourly): ingest -> validate -> score -> reconcile -> sync Parquet
+│   ├── ci.yml                      # Ruff (app/src/tests), quota_check.py, pytest & static build smoke check
+│   ├── hourly_score.yml            # Hourly cron: HF history pull -> score 7 cities -> reconcile -> HF push
+│   ├── retrain_champions.yml       # Weekly cron: HF history pull -> retrain champions -> HF Model Hub push
+│   ├── backfill_history.yml        # Manual dispatch: backfill 2yr CAMS/weather + 75d Air4Thai for new cities
+│   ├── deploy_pages.yml            # Hourly static dashboard build -> GitHub Pages (+ optional HF Static Space)
 │   └── continuous_train.yml        # L3 CT: drift gate check -> retrain Challenger -> Golden Events -> promote
 ├── tests/
 │   ├── test_schemas.py             # Pandera negative/null/sentinel -1 & UTC tests
 │   ├── test_leakage.py             # Point-in-time forecast_issue_time_utc leakage guards
+│   ├── test_cities.py              # Active city & station registry consistency checks
 │   ├── test_api.py                 # FastAPI schema & p95 < 250 ms latency SLA test
-│   └── test_golden_events.py       # Regression suite across the 8 Golden Reference Events
+│   └── test_golden_events.py       # Regression suite across the 8 Golden Reference Events (+ unit/e2e suites)
 └── framing-dossier.md
 ```
 
@@ -263,24 +285,28 @@ MLOps-project-1/
 ```mermaid
 flowchart LR
     subgraph Sources["Free Open Data Sources (Zero CC)"]
-        OM_AQ["Open-Meteo Air Quality API<br/>(CAMS Global 0.4 deg, keyless)"]
+        OM_AQ["Open-Meteo Air Quality API<br/>(CAMS Global 0.4 deg, 9 vars, keyless)"]
         OM_WX["Open-Meteo Weather &<br/>Historical Forecast APIs (keyless)"]
+        STN["Air4Thai PCD History &<br/>OpenAQ AWS S3 Archive (Station Target)"]
+        FIRMS["NASA FIRMS Hotspots<br/>(Keyless 7d live / MAP_KEY history)"]
         HOL["python-holidays TH<br/>(MIT, 100% offline)"]
-        OPT["Optional L3: OpenAQ v3 /<br/>AWS S3 / Air4Thai"]
     end
 
-    subgraph LocalOrCI["Local Docker Compose & GitHub Actions (CPU)"]
-        ING["Ingestor + Pandera Guard<br/>(1 req/s backfill; hourly live)"]
-        DB[("DuckDB + Partitioned Parquet<br/>(Idempotent UPSERT Store)")]
-        TRAIN["Training & CT Pipeline<br/>(Baselines + LightGBM + Conformal)"]
-        MLF["MLflow Tracking & Registry<br/>(Champion / Challenger)"]
+    subgraph LocalOrCI["Local Docker Compose & GitHub Actions (CPU, 7 Active Cities)"]
+        ING["Ingestors + Pandera Guard<br/>(1 req/s backfill; hourly live)"]
+        DB[("DuckDB + Monthly Parquet<br/>(Idempotent UPSERT Store)")]
+        SCORE["Hourly Scoring & Explainability<br/>(hourly_job.py + exact SHAP)"]
+        TRAIN["Weekly Retrain & CT Pipeline<br/>(Baselines, Ridge, LightGBM + Conformal)"]
+        MLF["MLflow Tracking & Local Registry<br/>(Champion / Challenger)"]
         API["FastAPI + Uvicorn Container<br/>(/predict, /health, /metrics)"]
         MON["Evidently Drift + Dual-Gate<br/>(Covariate vs Regime Residuals)"]
     end
 
-    subgraph PublicCloud["Zero-CC Public Observability"]
-        SYNC[("HF Dataset Repo / Git Artifact<br/>(Persisted Parquet & Reports)")]
-        HF["Hugging Face Spaces (Docker, :7860)<br/>Streamlit Live Pred-vs-Actual + Evidently"]
+    subgraph PublicCloud["Zero-CC Persistence & Public Dashboards (2026 Policy-Compliant)"]
+        HF_DS[("HF Dataset Repo (HF_DATASET_REPO)<br/>Monthly History + Parquet Ledgers")]
+        HF_MOD[("HF Model Hub (PM25_MODEL_REPO)<br/>Pickle-Free JSON/Text Champions")]
+        ST_CLOUD["Streamlit Community Cloud<br/>(Interactive 5-Tab Bilingual Dashboard)"]
+        PAGES["GitHub Pages / HF Static Space<br/>(Always-On Static HTML + SVG)"]
     end
 
     subgraph OptLocal["Opt-In Local-Only Profile"]
@@ -290,18 +316,24 @@ flowchart LR
 
     OM_AQ --> ING
     OM_WX --> ING
+    STN --> ING
+    FIRMS --> ING
     HOL --> ING
-    OPT -.-> ING
     ING --> DB
+    HF_DS <-->|"Pull / Push Monthly Parquet"| DB
+    DB --> SCORE
+    HF_MOD -->|"Pinned SHA Pull"| SCORE
+    SCORE --> HF_DS
     DB --> TRAIN
     TRAIN --> MLF
+    TRAIN -->|"Weekly Champion Push"| HF_MOD
     MLF --> API
     DB --> API
     DB --> MON
     MON -->|"Dual-Gate Breach"| TRAIN
-    DB --> SYNC
-    MON --> SYNC
-    SYNC --> HF
+    MON --> HF_DS
+    HF_DS --> ST_CLOUD
+    HF_DS --> PAGES
     API -.-> PROM
     PROM -.-> GRAF
 ```

@@ -437,3 +437,167 @@ def test_docker_and_ci_hardening_contracts() -> None:
     pages_raw = (REPO_ROOT / ".github" / "workflows" / "deploy_pages.yml").read_text(encoding="utf-8")
     assert "hourly_job" not in pages_raw
     assert "pip install --quiet huggingface_hub" not in pages_raw
+
+
+def test_build_static_svg_chart_empty_single_row_and_timestamp_gap_scaling() -> None:
+    import re
+
+    from app.build_static import _build_svg_chart
+
+    assert "empty-chart" in _build_svg_chart(pd.DataFrame(), "Bangkok +6h")
+    assert "empty-chart" in _build_svg_chart(pd.DataFrame([{"y_actual": 25.0}]), "Bangkok +6h")
+
+    base = pd.Timestamp("2026-01-10T00:00Z")
+    one_row = pd.DataFrame(
+        [{"target_time_utc": base, "y_actual": 32.0, "y_pred": 30.0, "cams_pm2_5_forecast": 28.0}]
+    )
+    svg_one = _build_svg_chart(one_row, "Bangkok +6h")
+    assert "<svg " in svg_one
+    assert "<circle " in svg_one
+
+    # 4 points at 0h, 1h, 10h, 11h: 9h gap (> 3h) must break into 2 polylines, and 1h must be near 1/11 of width.
+    gapped = pd.DataFrame(
+        [
+            {"target_time_utc": base + pd.Timedelta(hours=h), "y_actual": 20.0 + h}
+            for h in (0, 1, 10, 11)
+        ]
+    )
+    svg_gap = _build_svg_chart(gapped, "Bangkok +6h")
+    actual_polylines = re.findall(r'<polyline[^>]*stroke="#0f172a"[^>]*points="([^"]+)"', svg_gap)
+    assert len(actual_polylines) == 2
+
+    first_seg_xs = [float(pt.split(",")[0]) for pt in actual_polylines[0].split()]
+    second_seg_xs = [float(pt.split(",")[0]) for pt in actual_polylines[1].split()]
+    # pad_l=44, inner_w=580 -> x(0h)=44.0, x(1h)=44 + 580/11 ~= 96.7, x(10h)=44 + 580*10/11 ~= 571.3, x(11h)=624.0
+    assert first_seg_xs[0] == pytest.approx(44.0, abs=0.2)
+    assert first_seg_xs[1] == pytest.approx(44.0 + 580.0 / 11.0, abs=0.2)
+    assert second_seg_xs[0] == pytest.approx(44.0 + 580.0 * 10.0 / 11.0, abs=0.2)
+    assert second_seg_xs[1] == pytest.approx(624.0, abs=0.2)
+
+
+def test_build_static_site_real_ledgers_dedup_7city_order_and_rel_noopener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.build_static import build_static_site
+    from app.content import CITY_NAMES, city_name
+
+    monkeypatch.delenv("HF_DATASET_REPO", raising=False)
+    ledger_dir = tmp_path / "ledgers"
+    report_dir = tmp_path / "reports"
+    out_dir = tmp_path / "site"
+    ledger_dir.mkdir()
+    report_dir.mkdir()
+
+    base = datetime(2026, 2, 1, 0, 0, tzinfo=UTC)
+    shuffled_cities = ["hat_yai", "rayong", "nan", "bangkok", "khon_kaen", "chiang_rai", "chiang_mai"]
+    recon_rows = []
+    pred_rows = []
+    for city in shuffled_cities:
+        for h in (6, 24):
+            for step in range(2):
+                target = base + timedelta(hours=step)
+                recon_rows.append(
+                    {
+                        "city_id": city,
+                        "forecast_issue_time_utc": target - timedelta(hours=h),
+                        "target_time_utc": target,
+                        "horizon_h": h,
+                        "model_name": "lgbm_cams_residual",
+                        "y_pred": 30.0 + step,
+                        "cams_pm2_5_forecast": 35.0,
+                        "y_actual": 31.0 + step,
+                        "residual": 1.0,
+                    }
+                )
+            # Duplicate target_time_utc with older vs newer issue time; newer (33.5) must win over older (999.0).
+            target = base + timedelta(hours=6)
+            pred_rows.append(
+                {
+                    "city_id": city,
+                    "forecast_issue_time_utc": target - timedelta(hours=h + 2),
+                    "target_time_utc": target,
+                    "horizon_h": h,
+                    "model_name": "lgbm_cams_residual",
+                    "y_pred": 999.0,
+                    "created_at_utc": target - timedelta(hours=h + 2),
+                }
+            )
+            pred_rows.append(
+                {
+                    "city_id": city,
+                    "forecast_issue_time_utc": target - timedelta(hours=h),
+                    "target_time_utc": target,
+                    "horizon_h": h,
+                    "model_name": "lgbm_cams_residual",
+                    "y_pred": 33.5,
+                    "created_at_utc": target - timedelta(hours=h),
+                }
+            )
+
+    pd.DataFrame(recon_rows).to_parquet(ledger_dir / "reconciled.parquet", index=False)
+    pd.DataFrame(pred_rows).to_parquet(ledger_dir / "predictions.parquet", index=False)
+    (report_dir / "evidently_report.html").write_text("<html><body>Drift</body></html>", encoding="utf-8")
+
+    summary = build_static_site(ledger_dir=ledger_dir, report_dir=report_dir, output_dir=out_dir)
+    assert summary["is_demo"] is False
+    assert summary["has_evidently"] is True
+
+    html_text = (out_dir / "index.html").read_text(encoding="utf-8")
+    assert 'target="_blank" rel="noopener noreferrer"' in html_text
+    assert "33.50 µg/m³" in html_text
+    assert "999.00 µg/m³" not in html_text
+
+    # Canonical CITY_NAMES order (not alphabetical).
+    positions = [html_text.index(f"{city_name(c, 'en')} (+6h)") for c in CITY_NAMES]
+    assert positions == sorted(positions)
+
+
+def test_build_static_site_empty_frames_and_missing_columns_fallback_to_7_cities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.build_static as static_mod
+    from app.content import CITY_NAMES, city_name
+
+    monkeypatch.setattr(
+        static_mod,
+        "load_ledger_data",
+        lambda _dir: {
+            "reconciled": pd.DataFrame(),
+            "predictions": pd.DataFrame([{"unexpected_col": 1}]),
+            "alerts": pd.DataFrame(),
+            "quota_status": {},
+            "is_demo": False,
+        },
+    )
+
+    out_dir = tmp_path / "site_empty"
+    summary = static_mod.build_static_site(
+        ledger_dir=tmp_path,
+        report_dir=tmp_path / "no_reports",
+        output_dir=out_dir,
+    )
+    assert summary["reconciled_rows"] == 0
+    html_text = (out_dir / "index.html").read_text(encoding="utf-8")
+    positions = [html_text.index(f"{city_name(c, 'en')} (+6h)") for c in CITY_NAMES]
+    assert positions == sorted(positions)
+    assert "No reconciled series available" in html_text
+
+
+def test_build_static_site_cli_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.build_static import main as static_main
+
+    monkeypatch.delenv("HF_DATASET_REPO", raising=False)
+    out_dir = tmp_path / "cli_site"
+    rc = static_main(
+        [
+            "--ledger-dir",
+            str(tmp_path / "missing_ledgers"),
+            "--report-dir",
+            str(tmp_path / "missing_reports"),
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "index.html").exists()
+    assert (out_dir / "README.md").exists()

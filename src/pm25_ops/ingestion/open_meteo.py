@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import pandas as pd
 
+from pm25_ops.config import load_cities
+
 if TYPE_CHECKING:
     from pm25_ops.storage.duckdb_store import DuckDBStore
 
@@ -54,48 +56,32 @@ WEATHER_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 HISTORICAL_FORECAST_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 ERA5_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 
-# Canonical city coordinates (Section 2.2 of framing-dossier.md)
-DEFAULT_CITIES: dict[str, tuple[float, float]] = {
-    "bangkok": (13.7563, 100.5018),
-    "chiang_mai": (18.7883, 98.9853),
-    "chiang_rai": (19.9105, 99.8406),
-    "nan": (18.7756, 100.7730),
-    "khon_kaen": (16.4322, 102.8236),
-    "hat_yai": (7.0086, 100.4747),
-    "rayong": (12.6814, 101.2816),
-}
+def _default_city_coordinates() -> dict[str, tuple[float, float]]:
+    try:
+        return {
+            city_id.lower(): (city.latitude, city.longitude)
+            for city_id, city in load_cities().items()
+        }
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+# Canonical city coordinates loaded from configs/cities.yaml via pm25_ops.config.load_cities.
+DEFAULT_CITIES: dict[str, tuple[float, float]] = _default_city_coordinates()
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
 
 def load_city_coordinates(config_path: str | Path | None = None) -> dict[str, tuple[float, float]]:
-    """Load city coordinates from ``configs/cities.yaml`` if available, else defaults."""
-    cities = dict(DEFAULT_CITIES)
-    path = Path(config_path) if config_path is not None else Path("configs/cities.yaml")
-    if not path.exists():
-        return cities
+    """Load city coordinates from ``configs/cities.yaml`` via :func:`pm25_ops.config.load_cities`."""
     try:
-        import yaml  # type: ignore[import-untyped]
-    except ImportError:
-        return cities
-
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    entries = raw.get("cities", raw) if isinstance(raw, dict) else {}
-    if isinstance(entries, dict):
-        for city_id, meta in entries.items():
-            if isinstance(meta, dict):
-                lat = meta.get("lat", meta.get("latitude"))
-                lon = meta.get("lon", meta.get("longitude"))
-                if lat is not None and lon is not None:
-                    cities[str(city_id).lower()] = (float(lat), float(lon))
-    elif isinstance(entries, list):
-        for meta in entries:
-            if isinstance(meta, dict) and "id" in meta:
-                lat = meta.get("lat", meta.get("latitude"))
-                lon = meta.get("lon", meta.get("longitude"))
-                if lat is not None and lon is not None:
-                    cities[str(meta["id"]).lower()] = (float(lat), float(lon))
-    return cities
+        loaded = load_cities(config_path)
+    except FileNotFoundError:
+        return dict(DEFAULT_CITIES)
+    return {
+        city_id.lower(): (city.latitude, city.longitude)
+        for city_id, city in loaded.items()
+    }
 
 
 def build_quarterly_chunks(

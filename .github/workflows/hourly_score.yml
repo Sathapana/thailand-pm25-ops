@@ -14,6 +14,9 @@ on:
           - "false"
           - "true"
 
+permissions:
+  contents: read
+
 concurrency:
   group: hourly-pm25-scoring
   cancel-in-progress: false

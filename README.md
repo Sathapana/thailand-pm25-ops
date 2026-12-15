@@ -2,7 +2,7 @@
 
 CPU-only, zero-credit-card MLOps pipeline that forecasts hourly ambient $\text{PM}_{2.5}$ ($\mu\text{g/m}^3$) at **`+6h`** and **`+24h`** horizons across Thailand — starting with a reproducible **Level 1 Bangkok** vertical slice then **Chiang Mai** (Level 2), and now serving a **7-city fleet** (Level 3): Bangkok, Chiang Mai, Chiang Rai, Nan, Khon Kaen, Hat Yai and Rayong.
 
-See [`framing-dossier.md`](./framing-dossier.md) for the complete technical framing, data compliance matrix, benchmark ladder, Golden Reference Events, and Level 1–3 ADRs.
+See [`framing-dossier.md`](./framing-dossier.md) (English) or [`docs_th/framing-dossier.md`](./docs_th/framing-dossier.md) (ภาษาไทย / Thai) for the complete technical framing, data compliance matrix, benchmark ladder, Golden Reference Events, and Level 1–3 ADRs.
 
 ---
 
@@ -25,10 +25,11 @@ python-holidays ("TH", 100% offline)      ──┘            │
 
 ### Repository Structure
 
-- `configs/cities.yaml` — Multi-city coordinates (`bangkok` active in L1; `chiang_mai` L2-ready; `khon_kaen`, `hat_yai`, `rayong` L3 placeholders).
+- `configs/cities.yaml` — Multi-city coordinates for the 7 active Thai cities (`bangkok`, `chiang_mai`, `chiang_rai`, `nan`, `khon_kaen`, `hat_yai`, `rayong`).
 - `configs/thresholds.yaml` — Thai PCD (`37.5` / `75.1` µg/m³), US EPA (`55.4` µg/m³), alert hysteresis (`2h` persistence / `6h` cooldown), and dual-gate drift thresholds (`1.25x` MAE, `SS_CAMS < 0` for `72h`).
-- `src/pm25_ops/` — Core Python package (`config.py`, `ingestion/`, `storage/`, `features/`, `modeling/`, `serving/`).
-- `docker/` — `Dockerfile.api` (lean CPU Python 3.11) and `docker-compose.yml` (`mlflow` + `api`).
+- `src/pm25_ops/` — Core Python package (`config.py`, `ingestion/`, `storage/`, `features/`, `modeling/`, `scoring/`, `serving/`, `monitoring/`).
+- `docker/` — `Dockerfile.api` (lean CPU Python 3.11), `Dockerfile.space`, `docker-compose.yml` (`mlflow` + `api` + `streamlit`), and opt-in `docker-compose.observability.yml`.
+- `docs_th/` — Thai translations of the framing dossier ([`docs_th/framing-dossier.md`](./docs_th/framing-dossier.md)) and research documents.
 - `.github/workflows/ci.yml` — Automated lint (`ruff`), quota verification (`research/quota_check.py`), and `pytest` suite.
 - `research/` — Verified framing artifacts and quota assertions.
 
@@ -133,12 +134,8 @@ people who do not know the project:
   next 24 h.
 - **Timeline**: the last 48 h measured, joined to the next 24 h forecast. Each future hour
   uses the most recent issue covering it (+6 h model for the first 6 h, +24 h after that).
-- **How accurate?**: plain-language error vs. raw CAMS, the share of hours where the color
-  level was right, and past forecasts vs. what was measured.
-- **How it works** and **For operators**: purpose, data, pipeline and limits; then drift,
-  alerts and quota.
-- It states which model is serving. Today that is the CAMS + persistence fallback,
-  because no trained artifact is deployed to the hourly job.
+- **Detail tabs (5 tabs, Thai/English)**: **Why this forecast?**, **Where the numbers come from**, **How accurate?**, **How it works**, and **For operators** (drift, alerts, HITL log, and quota).
+- It states which model is serving — the published Hugging Face Hub champion (e.g. `ridge@<date>+<rev>` or `lightgbm@<date>+<rev>`) when `PM25_MODEL_REPO` is configured (Level 3 §5), or the CAMS + persistence fallback when no champion is deployed or a city lacks sufficient ground-truth history.
 
 ```bash
 pip install -e ".[dev,dashboard]"
@@ -189,7 +186,7 @@ python -m pm25_ops.monitoring.drift --ledger-dir data/ledgers --output-dir data/
 ```
 
 - **Dual-Gate Invariant**: Raw covariate PSI/Wasserstein shifts alone (e.g., Typhoon Yagi rain washout) emit an **Informational Regime Shift — No Retrain** badge. Automated retraining triggers only on **true model degradation**: `7-day rolling MAE > 1.25x` validation baseline **OR** `SS_CAMS < 0` for `72` consecutive hours.
-- **Dashboard Integration**: `app/dashboard.py` organizes live observability into three tabs — **Live Forecast vs Actual** (with shaded **80% & 90% Conformal Prediction Interval bands**), **Drift & Dual-Gate** (Dual-Gate badge, covariate PSI, regime-stratified residuals, and embedded `evidently_report.html`), and **Alerts & HITL Log** (active episodes + DuckDB-backed operator incident qualification log via `pm25_ops.monitoring.hitl`).
+- **Dashboard Integration**: `app/dashboard.py` is a bilingual (Thai/English) dashboard with a live headline + 72 h timeline (with shaded **80% & 90% Conformal Prediction Interval bands**) above **five detail tabs**: **Why this forecast?** (additive driver waterfall & feature breakdown), **Where the numbers come from** (per-station Air4Thai readings & condition indicator cards), **How accurate?** (plain-language MAE vs. raw CAMS, color-band accuracy, and historical Forecast vs. Actuals), **How it works** (purpose, data, pipeline, and limits), and **For operators** (Dual-Gate drift badge, covariate PSI, regime-stratified residuals, embedded `evidently_report.html`, active alert episodes, quota health, and DuckDB-backed HITL incident log via `pm25_ops.monitoring.hitl`).
 
 ### 2. Conformal Intervals & Continuous Training (`pm25_ops.modeling.continuous_train`)
 

@@ -362,3 +362,76 @@ def test_demo_and_loaded_ledgers_carry_explanations(tmp_path: Path) -> None:
     data = load_ledger_data(tmp_path, hf_dataset_repo="")
     assert data["is_demo"] is False
     assert len(data["explanations"]) == len(EXPL) and data["station_readings"].empty
+
+
+def test_demo_model_name_matches_labels_and_kind_note() -> None:
+    from app.dashboard import _model_kind_note, describe_model_name
+
+    demo = build_demo_ledgers(hours=48)
+    assert set(demo["predictions"]["model_name"].unique()) == {"lgbm_cams_residual"}
+    assert set(demo["reconciled"]["model_name"].unique()) == {"lgbm_cams_residual"}
+    assert set(demo["explanations"]["model_name"].unique()) == {"lgbm_cams_residual@demo"}
+
+    serving = serving_model_name(demo["predictions"], "bangkok")
+    assert serving == "lgbm_cams_residual"
+    assert describe_model_name(serving, "en") == ("LightGBM correcting CAMS", "-")
+    assert describe_model_name(serving, "th") == ("LightGBM ปรับแก้ CAMS", "-")
+    assert describe_model_name("lgbm_cams_residual@2026-12-15+abc1234", "en") == (
+        "LightGBM correcting CAMS",
+        "2026-12-15",
+    )
+
+    assert _model_kind_note(serving) == "why_model_lightgbm"
+    assert _model_kind_note(str(demo["explanations"]["model_name"].iloc[0])) == "why_model_lightgbm"
+    assert _model_kind_note("cams_persistence_fallback") == "why_model_fallback"
+    assert _model_kind_note("raw_cams@2026-12-15") == "why_model_column"
+    assert _model_kind_note("ridge@2026-12-15") == "why_model_ridge"
+
+
+def test_forecast_at_lead_exact_fallback_and_empty() -> None:
+    from app.dashboard import _forecast_at_lead
+
+    assert _forecast_at_lead(pd.DataFrame(), T0, 6) is None
+
+    curve = pd.DataFrame(
+        [
+            {"target_time_utc": T0 + pd.Timedelta(hours=4), "y_pred": 28.0},
+            {"target_time_utc": T0 + pd.Timedelta(hours=6), "y_pred": 34.0},
+            {"target_time_utc": T0 + pd.Timedelta(hours=20), "y_pred": 41.0},
+        ]
+    )
+    exact = _forecast_at_lead(curve, T0, 6)
+    assert exact is not None and exact["y_pred"] == pytest.approx(34.0)
+
+    # +24h is missing, so it falls back to the latest target <= T0 + 24h (+20h).
+    fallback = _forecast_at_lead(curve, T0, 24)
+    assert fallback is not None and fallback["y_pred"] == pytest.approx(41.0)
+
+    # All targets are after T0 + 2h -> None.
+    assert _forecast_at_lead(curve, T0, 2) is None
+
+
+def test_module_level_cache_wrappers_delegate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.dashboard import _cached_drift_artifacts, _cached_hitl_incidents, _cached_ledgers
+
+    monkeypatch.delenv("HF_DATASET_REPO", raising=False)
+    ledgers = _cached_ledgers(str(tmp_path), None)
+    assert ledgers["is_demo"] is True
+
+    drift = _cached_drift_artifacts(str(tmp_path / "missing_reports"))
+    assert drift["available"] is False
+
+    hitl = _cached_hitl_incidents(str(tmp_path), str(tmp_path / "missing_reports"))
+    assert hitl.empty
+
+
+def test_streamlit_dashboard_apptest_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    st_testing = pytest.importorskip("streamlit.testing.v1")
+
+    monkeypatch.setenv("PM25_LEDGER_DIR", str(tmp_path / "empty_ledgers"))
+    monkeypatch.setenv("PM25_REPORT_DIR", str(tmp_path / "empty_reports"))
+    monkeypatch.delenv("HF_DATASET_REPO", raising=False)
+
+    dashboard_path = Path(__file__).resolve().parents[1] / "app" / "dashboard.py"
+    at = st_testing.AppTest.from_file(str(dashboard_path), default_timeout=30).run()
+    assert not at.exception

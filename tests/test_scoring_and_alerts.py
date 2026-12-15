@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import json
+import logging
+import ssl
+from datetime import date
 from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
 import yaml
 
+from pm25_ops.config import active_city_ids, load_cities
+from pm25_ops.ingestion.open_meteo import DEFAULT_CITIES, load_city_coordinates
+from pm25_ops.ingestion.openaq_air4thai import (
+    AIR4THAI_CA_BUNDLE_ENV,
+    Air4ThaiClient,
+)
 from pm25_ops.monitoring.alerts import ALERT_COLUMNS, AlertEngine, evaluate_alert_episodes
-from pm25_ops.scoring.hourly_job import compute_quota_status, run_hourly_job
+from pm25_ops.scoring.hourly_job import (
+    _build_city_predictions,
+    compute_quota_status,
+    generate_synthetic_live_window,
+    run_hourly_job,
+)
 from pm25_ops.scoring.hourly_job import main as hourly_job_main
 
 
@@ -244,3 +259,211 @@ class TestHourlyScoringJob:
         rendered = "\n".join(str(s.get("run", "")) for s in steps)
         assert "pm25_ops.scoring.hourly_job" in rendered
         assert "HF_DATASET_REPO" in "\n".join(str(s.get("env", "")) for s in steps)
+
+    def test_run_hourly_job_defaults_cities_to_active_city_ids(self, tmp_path: Path) -> None:
+        custom_cfg = tmp_path / "cities.yaml"
+        custom_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "cities": {
+                        "bangkok": {
+                            "name": "Bangkok",
+                            "latitude": 13.7563,
+                            "longitude": 100.5018,
+                            "active": True,
+                        },
+                        "hat_yai": {
+                            "name": "Hat Yai",
+                            "latitude": 7.0086,
+                            "longitude": 100.4747,
+                            "active": False,
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = run_hourly_job(
+            horizons=[6],
+            duckdb_path=tmp_path / "default_cities.duckdb",
+            ledger_dir=tmp_path / "default_ledgers",
+            config_path=custom_cfg,
+            synthetic_smoke=True,
+        )
+        assert result.cities == tuple(active_city_ids(custom_cfg)) == ("bangkok",)
+
+    def test_zero_hotspots_vs_failed_firms_fetch(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        as_of = pd.Timestamp("2025-01-24T12:00:00Z")
+        aq_df, wx_df, cams_df = generate_synthetic_live_window(
+            "bangkok", as_of_utc=as_of, past_hours=120, forecast_hours=24
+        )
+        aq_actuals = aq_df[aq_df["timestamp_utc"] <= as_of].copy()
+        cams_lookup = cams_df.set_index("timestamp_utc")["cams_pm2_5_forecast"]
+
+        # 1. Explicit coverage_start_utc with 0 hotspots produces 0.0 fire features (not NaN)
+        expl_zero: list[pd.DataFrame] = []
+        _build_city_predictions(
+            city_id="bangkok",
+            aq_actuals=aq_actuals,
+            wx_df=wx_df,
+            cams_lookup=cams_lookup,
+            horizons=(6,),
+            as_of_utc=as_of,
+            model_dir=None,
+            hotspots=pd.DataFrame(),
+            fire_coverage_start_utc=as_of - pd.Timedelta(days=7),
+            city_latlon=(13.7563, 100.5018),
+            explanations_out=expl_zero,
+        )
+        zero_df = pd.concat(expl_zero, ignore_index=True)
+        fire_rows = zero_df[zero_df["feature"] == "fire_count_200km_24h"]
+        assert not fire_rows.empty
+        assert float(fire_rows["feature_value"].iloc[0]) == pytest.approx(0.0)
+
+        # 2. Missing coverage_start_utc (e.g. failed FIRMS) does not fabricate 0.0 fire features
+        expl_missing: list[pd.DataFrame] = []
+        _build_city_predictions(
+            city_id="bangkok",
+            aq_actuals=aq_actuals,
+            wx_df=wx_df,
+            cams_lookup=cams_lookup,
+            horizons=(6,),
+            as_of_utc=as_of,
+            model_dir=None,
+            hotspots=None,
+            fire_coverage_start_utc=None,
+            city_latlon=(13.7563, 100.5018),
+            explanations_out=expl_missing,
+        )
+        missing_df = pd.concat(expl_missing, ignore_index=True)
+        assert missing_df[missing_df["feature"] == "fire_count_200km_24h"].empty
+
+        # 3. End-to-end live mode when FIRMS raises logs warning and keeps scoring alive
+        import pm25_ops.scoring.hourly_job as hj
+
+        class _FailingFirms:
+            def __enter__(self) -> _FailingFirms:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+            def fetch_recent(self) -> pd.DataFrame:
+                raise httpx.ConnectError("FIRMS unavailable")
+
+        class _StubOpenMeteo:
+            def __init__(self, **kwargs: object) -> None:
+                pass
+
+            def fetch_live_window(self, **kwargs: object) -> tuple[pd.DataFrame, pd.DataFrame]:
+                return aq_df.copy(), wx_df.copy()
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(hj, "FirmsClient", _FailingFirms)
+        monkeypatch.setattr(hj, "OpenMeteoClient", _StubOpenMeteo)
+        with caplog.at_level(logging.WARNING, logger="pm25_ops.scoring.hourly_job"):
+            res = run_hourly_job(
+                cities=["bangkok"],
+                horizons=[6],
+                duckdb_path=tmp_path / "firms_fail.duckdb",
+                ledger_dir=tmp_path / "firms_fail_ledgers",
+                model_dir=None,
+                as_of_utc=as_of,
+                target_source="cams",
+                synthetic_smoke=False,
+            )
+        assert res.fire_hotspots_upserted == 0
+        assert res.predictions_upserted > 0
+        assert any("FIRMS fetch failed" in rec.message for rec in caplog.records)
+
+
+class TestCityConfigAndAir4ThaiTLS:
+    def test_open_meteo_reuses_config_load_cities(self, tmp_path: Path) -> None:
+        cfg_cities = load_cities()
+        expected = {cid.lower(): (c.latitude, c.longitude) for cid, c in cfg_cities.items()}
+        assert DEFAULT_CITIES == expected
+        assert load_city_coordinates() == expected
+        # Nonexistent config path falls back to DEFAULT_CITIES
+        assert load_city_coordinates(tmp_path / "missing.yaml") == DEFAULT_CITIES
+
+    def test_air4thai_ca_bundle_env_var(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        missing_bundle = tmp_path / "missing_ca.pem"
+        monkeypatch.setenv(AIR4THAI_CA_BUNDLE_ENV, str(missing_bundle))
+        with pytest.raises(FileNotFoundError, match=AIR4THAI_CA_BUNDLE_ENV):
+            Air4ThaiClient()
+
+        ca_file = tmp_path / "custom_ca.pem"
+        ca_file.write_text("dummy-pem", encoding="utf-8")
+        sentinel_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        captured: dict[str, object] = {}
+
+        def _fake_create_ctx(*, cafile: str | None = None, capath: str | None = None) -> ssl.SSLContext:
+            captured["cafile"] = cafile
+            captured["capath"] = capath
+            return sentinel_ctx
+
+        monkeypatch.setenv(AIR4THAI_CA_BUNDLE_ENV, str(ca_file))
+        monkeypatch.setattr(ssl, "create_default_context", _fake_create_ctx)
+        with Air4ThaiClient() as client:
+            assert client.ca_bundle == str(ca_file)
+            assert captured["cafile"] == str(ca_file)
+
+    def test_air4thai_tls_fallback_logs_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class _FailingTLSClient:
+            def get(self, url: str, **kwargs: object) -> httpx.Response:
+                raise httpx.ConnectError("SSL: CERTIFICATE_VERIFY_FAILED")
+
+            def close(self) -> None:
+                return None
+
+        fallback_verify_args: list[object] = []
+
+        class _StubFallbackClient:
+            def __init__(self, *, timeout: float, verify: object = True) -> None:
+                fallback_verify_args.append(verify)
+
+            def __enter__(self) -> _StubFallbackClient:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+            def get(self, url: str, **kwargs: object) -> httpx.Response:
+                if "getHistoryData" in url:
+                    return httpx.Response(
+                        200,
+                        json={"result": "OK", "stations": []},
+                        request=httpx.Request("GET", url),
+                    )
+                return httpx.Response(
+                    200,
+                    json={"stations": []},
+                    request=httpx.Request("GET", url),
+                )
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(httpx, "Client", _StubFallbackClient)
+        with caplog.at_level(logging.WARNING, logger="pm25_ops.ingestion.openaq_air4thai"):
+            client = Air4ThaiClient(client=_FailingTLSClient(), allow_tls_fallback=True)  # type: ignore[arg-type]
+            snap = client.fetch_current_stations(non_blocking=False)
+            hist = client.fetch_history(["02t"], date(2026, 3, 1), date(2026, 3, 2), non_blocking=False)
+
+        assert snap.empty
+        assert hist.empty
+        assert fallback_verify_args == [False, False]
+        warning_msgs = [rec.message for rec in caplog.records if rec.levelno == logging.WARNING]
+        assert any("verify=False" in m and AIR4THAI_CA_BUNDLE_ENV in m for m in warning_msgs)
+        assert any("history TLS verification failed" in m for m in warning_msgs)

@@ -8,6 +8,9 @@ on:
     - cron: "0 3 * * 1"   # Mondays 03:00 UTC (10:00 Bangkok)
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: pm25-retrain-champions
   cancel-in-progress: false

@@ -518,6 +518,7 @@ def _build_city_predictions(
     model_dir: Path | None,
     issue_lookback_hours: int = 48,
     hotspots: pd.DataFrame | None = None,
+    fire_coverage_start_utc: pd.Timestamp | None = None,
     city_latlon: tuple[float, float] | None = None,
     explanations_out: list[pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
@@ -537,9 +538,16 @@ def _build_city_predictions(
     )
     if joined.empty:
         return pd.DataFrame()
-    if hotspots is not None and not hotspots.empty and city_latlon is not None:
+    if city_latlon is not None and (
+        fire_coverage_start_utc is not None
+        or (hotspots is not None and not hotspots.empty)
+    ):
         joined = compute_fire_features(
-            joined, hotspots, latitude=city_latlon[0], longitude=city_latlon[1]
+            joined,
+            hotspots if hotspots is not None else pd.DataFrame(),
+            latitude=city_latlon[0],
+            longitude=city_latlon[1],
+            coverage_start_utc=fire_coverage_start_utc,
         )
 
     cutoff_issue = as_of_utc - pd.Timedelta(hours=issue_lookback_hours)
@@ -657,7 +665,7 @@ def build_station_observation_frame(
 
 def run_hourly_job(
     *,
-    cities: Sequence[str] = ("bangkok", "chiang_mai"),
+    cities: Sequence[str] | None = None,
     horizons: Sequence[int] = (6, 24),
     duckdb_path: str | Path = "data/pm25_ops.duckdb",
     ledger_dir: str | Path = "data/ledgers",
@@ -677,7 +685,8 @@ def run_hourly_job(
     models are downloaded into ``model_dir`` before scoring. A failed download is logged and
     scoring continues with whatever is already in ``model_dir`` (or the fallback blend).
     """
-    city_list = tuple(str(c).strip().lower() for c in cities)
+    raw_cities = cities if cities is not None else active_city_ids(config_path)
+    city_list = tuple(str(c).strip().lower() for c in raw_cities)
     horizon_list = tuple(int(h) for h in horizons)
     if not city_list:
         raise ValueError("At least one city must be specified.")
@@ -718,16 +727,24 @@ def run_hourly_job(
     explanation_frames: list[pd.DataFrame] = []
 
     with DuckDBStore(db_path) as store:
-        hotspots = pd.DataFrame()
+        hotspots: pd.DataFrame | None = None
+        fire_coverage_start_utc: pd.Timestamp | None = None
         total_fire_upserted = 0
         if not synthetic_smoke:
             # Keyless rolling 7-day FIRMS feeds: enough for 48 h issue lookback + 51 h windows.
-            with FirmsClient() as firms:
-                recent_fires = firms.fetch_recent()
-            total_fire_upserted = store.upsert_fire_hotspots(recent_fires)
-            hotspots = store.query_fire_hotspots(
-                start_utc=resolved_as_of - pd.Timedelta(days=7), end_utc=resolved_as_of
-            )
+            fire_window_start = resolved_as_of - pd.Timedelta(days=7)
+            try:
+                with FirmsClient() as firms:
+                    recent_fires = firms.fetch_recent()
+                total_fire_upserted = store.upsert_fire_hotspots(recent_fires)
+                hotspots = store.query_fire_hotspots(
+                    start_utc=fire_window_start, end_utc=resolved_as_of
+                )
+                fire_coverage_start_utc = fire_window_start
+            except Exception as exc:
+                logger.warning("FIRMS fetch failed (%s); fire features will remain NaN.", exc)
+                hotspots = None
+                fire_coverage_start_utc = None
         client_cm = None if synthetic_smoke else OpenMeteoClient(pace_sec=pace_sec)
         try:
             for city_id in city_list:
@@ -811,6 +828,7 @@ def run_hourly_job(
 
                 preds_df = _build_city_predictions(
                     hotspots=hotspots,
+                    fire_coverage_start_utc=fire_coverage_start_utc,
                     city_latlon=city_coords.get(city_id),
                     city_id=city_id,
                     aq_actuals=obs_frame,
@@ -1022,7 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = _build_arg_parser().parse_args(argv)
     result = run_hourly_job(
-        cities=args.cities or active_city_ids(args.config),
+        cities=args.cities if args.cities is not None else active_city_ids(args.config),
         horizons=args.horizons,
         duckdb_path=args.duckdb_path,
         ledger_dir=args.ledger_dir,

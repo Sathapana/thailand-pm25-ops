@@ -109,7 +109,7 @@ def build_demo_ledgers(hours: int = 168) -> dict[str, Any]:
                         "forecast_issue_time_utc": issue_ts,
                         "target_time_utc": target_ts,
                         "horizon_h": horizon_h,
-                        "model_name": "lightgbm_cams_residual",
+                        "model_name": "lgbm_cams_residual",
                         "y_pred": y_hat,
                         "cams_pm2_5_forecast": float(round(max(4.0, expected - 2.0), 2)),
                         "y_pred_lower": round(max(0.0, y_hat - 6.0), 2),
@@ -151,7 +151,7 @@ def build_demo_ledgers(hours: int = 168) -> dict[str, Any]:
                         "forecast_issue_time_utc": issue_ts,
                         "target_time_utc": target_ts,
                         "horizon_h": horizon_h,
-                        "model_name": "lightgbm_cams_residual",
+                        "model_name": "lgbm_cams_residual",
                         "y_pred": y_hat,
                         "cams_pm2_5_forecast": cams_hat,
                         "y_pred_lower": round(max(0.0, y_hat - 6.0), 2),
@@ -170,7 +170,7 @@ def build_demo_ledgers(hours: int = 168) -> dict[str, Any]:
                         "forecast_issue_time_utc": issue_ts,
                         "target_time_utc": target_ts,
                         "horizon_h": horizon_h,
-                        "model_name": "lightgbm_cams_residual",
+                        "model_name": "lgbm_cams_residual",
                         "y_pred": y_hat,
                         "cams_pm2_5_forecast": cams_hat,
                         "y_pred_lower": round(max(0.0, y_hat - 6.0), 2),
@@ -288,7 +288,7 @@ def _demo_explanations(
                     "forecast_issue_time_utc": latest["forecast_issue_time_utc"],
                     "target_time_utc": latest["target_time_utc"],
                     "horizon_h": int(horizon),
-                    "model_name": "ridge@demo",
+                    "model_name": "lgbm_cams_residual@demo",
                     "feature": feature,
                     "group": group,
                     "feature_value": value,
@@ -1533,6 +1533,31 @@ def _forecast_at_lead(curve: pd.DataFrame, as_of: pd.Timestamp, lead_h: int) -> 
     return later.iloc[-1] if not later.empty else None
 
 
+def _cache_data(**kwargs: Any) -> Any:
+    """Apply ``st.cache_data`` when Streamlit is available; no-op in offline/test mode."""
+    try:
+        import streamlit as st
+    except ImportError:
+        return lambda fn: fn
+    return st.cache_data(**kwargs)
+
+
+@_cache_data(ttl=LEDGER_REFRESH_SECONDS, show_spinner=False)
+def _cached_ledgers(ledger_dir: str, hf_repo: str | None) -> dict[str, Any]:
+    # One download/parse per 10 minutes for all visitors, not one per widget click.
+    return load_ledger_data(ledger_dir, hf_dataset_repo=hf_repo or "")
+
+
+@_cache_data(ttl=LEDGER_REFRESH_SECONDS, show_spinner=False)
+def _cached_drift_artifacts(report_dir: str) -> dict[str, Any]:
+    return load_drift_artifacts(report_dir)
+
+
+@_cache_data(ttl=LEDGER_REFRESH_SECONDS, show_spinner=False)
+def _cached_hitl_incidents(ledger_dir: str, report_dir: str) -> pd.DataFrame:
+    return _load_hitl_incidents(ledger_dir, report_dir)
+
+
 def main() -> None:
     """Render the public PM2.5 forecast dashboard."""
     import streamlit as st
@@ -1550,13 +1575,9 @@ def main() -> None:
             hf_repo = st.secrets.get("HF_DATASET_REPO")
         except Exception:
             hf_repo = None
-    @st.cache_data(ttl=LEDGER_REFRESH_SECONDS, show_spinner=False)
-    def _cached_ledgers(ledger_dir: str, hf_repo: str | None) -> dict[str, Any]:
-        # One download/parse per 10 minutes for all visitors, not one per widget click.
-        return load_ledger_data(ledger_dir, hf_dataset_repo=hf_repo or "")
 
     data = _cached_ledgers(ledger_dir, hf_repo)
-    drift_data = load_drift_artifacts(report_dir)
+    drift_data = _cached_drift_artifacts(report_dir)
     reconciled_df: pd.DataFrame = data["reconciled"]
     predictions_df: pd.DataFrame = data["predictions"]
     observations_df: pd.DataFrame = data.get("observations", pd.DataFrame())
@@ -1777,7 +1798,7 @@ def _render_ops_tab(
         st.dataframe(city_alerts, width="stretch", hide_index=True)
 
     st.subheader("Human-in-the-loop incident log")
-    hitl_df = _load_hitl_incidents(ledger_dir, report_dir)
+    hitl_df = _cached_hitl_incidents(ledger_dir, report_dir)
     if hitl_df.empty:
         st.caption(
             "No incident qualifications yet (tags: true_model_degradation, benign_regime_shift,"

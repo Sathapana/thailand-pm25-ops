@@ -13,6 +13,7 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime
@@ -65,9 +66,37 @@ def _read_drift_status(report_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def _city_seed(city_id: str, base_seed: int = 42) -> int:
+    digest = hashlib.sha256(f"{base_seed}:{city_id}".encode()).digest()
+    return int.from_bytes(digest[:4], "little")
+
+
+def _cleanup_tmp_artifacts(tracking_uri: str) -> int:
+    """Remove temporary pickle artifacts staged for ``mlflow.log_artifact``."""
+    tmp_dir = (
+        Path(tracking_uri) / "_tmp_artifacts"
+        if "://" not in tracking_uri
+        else Path("./mlruns/_tmp_artifacts")
+    )
+    if not tmp_dir.is_dir():
+        return 0
+    removed = 0
+    for pkl_path in tmp_dir.glob("*.pkl"):
+        try:
+            pkl_path.unlink()
+            removed += 1
+        except OSError as exc:
+            logger.warning("Failed to remove temporary artifact %s: %s", pkl_path, exc)
+    try:
+        tmp_dir.rmdir()
+    except OSError:
+        pass
+    return removed
+
+
 def _load_city_dataset(city: str, synthetic_smoke: bool) -> pd.DataFrame:
     if synthetic_smoke:
-        seed = 42 + (abs(hash(city)) % 1000)
+        seed = _city_seed(city)
         return generate_synthetic_bangkok_data(n_hours=24 * 45, city_id=city, seed=seed)
 
     default_parquet = Path("data") / "processed" / f"{city}.parquet"
@@ -197,15 +226,18 @@ def run_continuous_training(
         raw_df = _load_city_dataset(city, synthetic_smoke=synthetic_smoke)
         for h in horizons:
             horizon_h = int(h)
-            train_res = train_and_evaluate_horizon(
-                raw_df,
-                horizon_h=horizon_h,
-                city_id=city,
-                n_splits=3,
-                tracking_uri=mlflow_tracking_uri,
-                experiment_name="pm25-ops-continuous-train",
-                lgbm_params=lgbm_params,
-            )
+            try:
+                train_res = train_and_evaluate_horizon(
+                    raw_df,
+                    horizon_h=horizon_h,
+                    city_id=city,
+                    n_splits=3,
+                    tracking_uri=mlflow_tracking_uri,
+                    experiment_name="pm25-ops-continuous-train",
+                    lgbm_params=lgbm_params,
+                )
+            finally:
+                _cleanup_tmp_artifacts(mlflow_tracking_uri)
             winner_name = str(train_res["winner_model"])
             winner_run_id = str(train_res["winner_run_id"])
             challenger_metrics = dict(train_res["cv_results"][winner_name]["metrics"])

@@ -15,8 +15,10 @@ from __future__ import annotations
 import logging
 import os
 import re
+import ssl
 from dataclasses import dataclass
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -37,6 +39,7 @@ AIR4THAI_ENDPOINT_URL: str = "http://air4thai.pcd.go.th/services/getNewAQI_JSON.
 # retains roughly the last 75 days.
 AIR4THAI_HISTORY_URL: str = "http://air4thai.com/forweb/getHistoryData.php"
 AIR4THAI_HISTORY_MAX_CHUNK_DAYS: int = 31
+AIR4THAI_CA_BUNDLE_ENV: str = "AIR4THAI_CA_BUNDLE"
 _AIR4THAI_STATION_ID_RE = re.compile(r"[A-Za-z0-9_]{1,16}")
 STATION_SOURCE_AIR4THAI: str = "air4thai"
 STATION_SOURCE_OPENAQ: str = "openaq_archive"
@@ -422,6 +425,37 @@ class OpenAQv3Client:
         return df
 
 
+def _build_air4thai_tls_verify(
+    verify_tls: bool,
+    ca_bundle: str | None,
+) -> bool | ssl.SSLContext:
+    """Resolve ``httpx.Client(verify=...)`` for Air4Thai, honoring ``AIR4THAI_CA_BUNDLE``."""
+    if not verify_tls:
+        return False
+    if not ca_bundle:
+        return True
+    bundle_path = Path(ca_bundle)
+    if not bundle_path.exists():
+        raise FileNotFoundError(
+            f"{AIR4THAI_CA_BUNDLE_ENV} path does not exist: {bundle_path}"
+        )
+    if bundle_path.is_dir():
+        return ssl.create_default_context(capath=str(bundle_path))
+    return ssl.create_default_context(cafile=str(bundle_path))
+
+
+def _is_tls_error(exc: BaseException) -> bool:
+    """Return True if a connection error stems from TLS/certificate verification."""
+    msg = str(exc).lower()
+    return (
+        isinstance(exc.__cause__, ssl.SSLError)
+        or isinstance(exc.__context__, ssl.SSLError)
+        or "ssl" in msg
+        or "certificate" in msg
+        or "tls" in msg
+    )
+
+
 class Air4ThaiClient:
     """Optional keyless Thai PCD Air4Thai client with TLS/timeout resilience and -1 -> NaN coercion."""
 
@@ -432,6 +466,7 @@ class Air4ThaiClient:
         timeout_sec: float = 15.0,
         verify_tls: bool = True,
         allow_tls_fallback: bool = True,
+        ca_bundle: str | os.PathLike[str] | None = None,
         transport: httpx.BaseTransport | None = None,
         client: httpx.Client | None = None,
     ) -> None:
@@ -439,14 +474,27 @@ class Air4ThaiClient:
         self.timeout_sec = float(timeout_sec)
         self.verify_tls = bool(verify_tls)
         self.allow_tls_fallback = bool(allow_tls_fallback)
+        resolved_bundle = (
+            os.fspath(ca_bundle).strip()
+            if ca_bundle is not None
+            else os.environ.get(AIR4THAI_CA_BUNDLE_ENV, "").strip()
+        )
+        self.ca_bundle: str | None = resolved_bundle or None
         self._transport = transport
         self._owns_client = client is None
+        if not self.verify_tls:
+            logger.warning(
+                "Air4ThaiClient initialized with verify_tls=False; TLS verification is disabled. "
+                "Set %s to a custom CA bundle PEM to verify TLS securely.",
+                AIR4THAI_CA_BUNDLE_ENV,
+            )
+        verify_setting = _build_air4thai_tls_verify(self.verify_tls, self.ca_bundle)
         self._client = (
             client
             if client is not None
             else httpx.Client(
                 timeout=self.timeout_sec,
-                verify=self.verify_tls,
+                verify=verify_setting,
                 transport=transport,
             )
         )
@@ -472,11 +520,13 @@ class Air4ThaiClient:
                 self.allow_tls_fallback
                 and self.verify_tls
                 and self._transport is None
-                and "ssl" in str(exc).lower()
+                and _is_tls_error(exc)
             ):
                 logger.warning(
-                    "Air4Thai TLS verification failed (%s); retrying with verify=False.",
+                    "Air4Thai TLS verification failed (%s); falling back to insecure verify=False. "
+                    "Set %s to a custom CA bundle PEM to verify TLS securely.",
                     exc,
+                    AIR4THAI_CA_BUNDLE_ENV,
                 )
                 with httpx.Client(timeout=self.timeout_sec, verify=False) as fallback_client:
                     response = fallback_client.get(self.endpoint_url)
@@ -597,13 +647,16 @@ class Air4ThaiClient:
             except httpx.ConnectError as exc:
                 if not (
                     self.allow_tls_fallback
+                    and self.verify_tls
                     and self._transport is None
-                    and "certificate" in str(exc).lower()
+                    and _is_tls_error(exc)
                 ):
                     raise
                 logger.warning(
-                    "Air4Thai history TLS verification failed (%s); retrying with verify=False.",
+                    "Air4Thai history TLS verification failed (%s); falling back to insecure "
+                    "verify=False. Set %s to a custom CA bundle PEM to verify TLS securely.",
                     exc,
+                    AIR4THAI_CA_BUNDLE_ENV,
                 )
                 fallback_client = httpx.Client(timeout=self.timeout_sec, verify=False)
                 return fallback_client.get(history_url, params=params, follow_redirects=True)
@@ -657,6 +710,7 @@ __all__ = [
     "OPENAQ_V3_MAX_LIMIT",
     "AIR4THAI_ENDPOINT_URL",
     "AIR4THAI_HISTORY_URL",
+    "AIR4THAI_CA_BUNDLE_ENV",
     "OPENAQ_ARCHIVE_HTTPS_BASE",
     "STATION_SOURCE_AIR4THAI",
     "STATION_SOURCE_OPENAQ",

@@ -17,8 +17,8 @@ from typing import Any
 
 import pandas as pd
 
+from app.content import CITY_NAMES, city_name, order_cities
 from app.dashboard import (
-    CITY_DISPLAY_NAMES,
     DEFAULT_LEDGER_DIR,
     DEFAULT_REPORT_DIR,
     THAI_PCD_ORANGE,
@@ -52,12 +52,17 @@ def _fmt_num(val: float | None, suffix: str = "", digits: int = 2) -> str:
     return f"{float(val):.{digits}f}{suffix}"
 
 
-def _build_svg_chart(df: pd.DataFrame, title: str) -> str:
+def _build_svg_chart(df: pd.DataFrame, title: str, *, max_gap_hours: float = 3.0) -> str:
     """Render a lightweight inline SVG line chart comparing Actual, Prediction, and CAMS."""
-    if df.empty:
+    if df is None or df.empty or "target_time_utc" not in df.columns:
         return f'<div class="empty-chart">No reconciled series available for {html.escape(title)}</div>'
 
-    plot_df = df.sort_values("target_time_utc").tail(72).reset_index(drop=True)
+    plot_df = df.copy()
+    plot_df["target_time_utc"] = pd.to_datetime(plot_df["target_time_utc"], utc=True, errors="coerce")
+    plot_df = plot_df.dropna(subset=["target_time_utc"]).sort_values("target_time_utc").tail(72).reset_index(drop=True)
+    if plot_df.empty:
+        return f'<div class="empty-chart">No reconciled series available for {html.escape(title)}</div>'
+
     width, height = 640, 220
     pad_l, pad_r, pad_t, pad_b = 44, 16, 20, 28
     inner_w = width - pad_l - pad_r
@@ -70,12 +75,15 @@ def _build_svg_chart(df: pd.DataFrame, title: str) -> str:
     max_y = max(vals + [45.0]) * 1.1
     min_y = 0.0
 
-    n = len(plot_df)
+    t_min = plot_df["target_time_utc"].iloc[0]
+    offsets = (plot_df["target_time_utc"] - t_min).dt.total_seconds().to_numpy(dtype=float)
+    span_sec = float(offsets[-1]) if len(offsets) > 1 else 0.0
+    gap_sec = max_gap_hours * 3600.0
 
-    def x_px(i: int) -> float:
-        if n <= 1:
+    def x_px(sec: float) -> float:
+        if span_sec <= 0.0:
             return pad_l + inner_w / 2.0
-        return pad_l + (i / (n - 1)) * inner_w
+        return pad_l + (sec / span_sec) * inner_w
 
     def y_px(v: float) -> float:
         frac = (v - min_y) / max(1e-6, (max_y - min_y))
@@ -84,17 +92,37 @@ def _build_svg_chart(df: pd.DataFrame, title: str) -> str:
     def polyline(col: str, color: str, dash: str = "") -> str:
         if col not in plot_df.columns:
             return ""
-        pts = []
-        for idx, raw_v in enumerate(plot_df[col]):
-            if pd.notna(raw_v):
-                pts.append(f"{x_px(idx):.1f},{y_px(float(raw_v)):.1f}")
-        if len(pts) < 2:
+        segments: list[list[tuple[float, float]]] = []
+        current: list[tuple[float, float]] = []
+        prev_sec: float | None = None
+        for sec, raw_v in zip(offsets, pd.to_numeric(plot_df[col], errors="coerce"), strict=True):
+            if pd.isna(raw_v):
+                if current:
+                    segments.append(current)
+                    current = []
+                prev_sec = None
+                continue
+            if prev_sec is not None and (sec - prev_sec) > gap_sec and current:
+                segments.append(current)
+                current = []
+            current.append((x_px(float(sec)), y_px(float(raw_v))))
+            prev_sec = float(sec)
+        if current:
+            segments.append(current)
+        if not segments:
             return ""
         dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
-        return (
-            f'<polyline fill="none" stroke="{color}" stroke-width="2.2"{dash_attr} '
-            f'points="{" ".join(pts)}" />'
-        )
+        parts: list[str] = []
+        for seg in segments:
+            if len(seg) >= 2:
+                pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+                parts.append(
+                    f'<polyline fill="none" stroke="{color}" stroke-width="2.2"{dash_attr} points="{pts}" />'
+                )
+            else:
+                x, y = seg[0]
+                parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.8" fill="{color}" />')
+        return "\n".join(parts)
 
     orange_y = y_px(THAI_PCD_ORANGE)
     lines = [
@@ -112,12 +140,16 @@ def _build_svg_chart(df: pd.DataFrame, title: str) -> str:
             f'stroke="#dc2626" stroke-width="1.2" stroke-dasharray="4,4" />'
         )
 
-    lines.append(polyline("cams_pm2_5_forecast", "#94a3b8", "5,4"))
-    lines.append(polyline("y_pred", "#2563eb"))
-    lines.append(polyline("y_actual", "#0f172a"))
+    for svg_part in (
+        polyline("cams_pm2_5_forecast", "#94a3b8", "5,4"),
+        polyline("y_pred", "#2563eb"),
+        polyline("y_actual", "#0f172a"),
+    ):
+        if svg_part:
+            lines.append(svg_part)
 
-    start_lbl = str(plot_df["target_time_utc"].iloc[0])[:16]
-    end_lbl = str(plot_df["target_time_utc"].iloc[-1])[:16]
+    start_lbl = plot_df["target_time_utc"].iloc[0].strftime("%Y-%m-%d %H:%M")
+    end_lbl = plot_df["target_time_utc"].iloc[-1].strftime("%Y-%m-%d %H:%M")
     lines.extend(
         [
             f'<text x="{pad_l}" y="{pad_t + 10}" font-size="10" fill="#475569">{max_y:.0f}</text>',
@@ -158,36 +190,54 @@ def build_static_site(
 
     cards_html: list[str] = []
     charts_html: list[str] = []
-    cities = sorted(
-        set(reconciled_df["city_id"].dropna().unique().tolist())
-        if not reconciled_df.empty and "city_id" in reconciled_df.columns
-        else ["bangkok", "chiang_mai"]
-    )
+    available_cities: set[str] = set()
+    if not reconciled_df.empty and "city_id" in reconciled_df.columns:
+        available_cities.update(reconciled_df["city_id"].dropna().astype(str).unique().tolist())
+    if not predictions_df.empty and "city_id" in predictions_df.columns:
+        available_cities.update(predictions_df["city_id"].dropna().astype(str).unique().tolist())
+    cities = order_cities(available_cities) if available_cities else list(CITY_NAMES.keys())
+
     for city_id in cities:
-        city_name = CITY_DISPLAY_NAMES.get(city_id, city_id.title())
+        display_name = city_name(city_id, "en")
         for horizon_h in (6, 24):
-            sub = (
-                reconciled_df[
+            if not reconciled_df.empty and {"city_id", "horizon_h"}.issubset(reconciled_df.columns):
+                sub = reconciled_df[
                     (reconciled_df["city_id"] == city_id)
                     & (reconciled_df["horizon_h"] == horizon_h)
                 ]
-                if not reconciled_df.empty
-                else pd.DataFrame()
-            )
+            else:
+                sub = pd.DataFrame()
             kpis = compute_dashboard_kpis(sub)
             latest_pred = None
-            if not predictions_df.empty:
+            if (
+                not predictions_df.empty
+                and {"city_id", "horizon_h", "target_time_utc", "y_pred"}.issubset(predictions_df.columns)
+            ):
                 psub = predictions_df[
                     (predictions_df["city_id"] == city_id)
                     & (predictions_df["horizon_h"] == horizon_h)
-                ].sort_values("target_time_utc")
-                if not psub.empty and "y_pred" in psub.columns:
-                    latest_pred = float(psub["y_pred"].iloc[-1])
+                ].copy()
+                if not psub.empty:
+                    psub["target_time_utc"] = pd.to_datetime(psub["target_time_utc"], utc=True, errors="coerce")
+                    psub = psub.dropna(subset=["target_time_utc", "y_pred"])
+                    if "forecast_issue_time_utc" in psub.columns:
+                        psub["forecast_issue_time_utc"] = pd.to_datetime(
+                            psub["forecast_issue_time_utc"], utc=True, errors="coerce"
+                        )
+                        psub = psub.sort_values(["target_time_utc", "forecast_issue_time_utc"]).drop_duplicates(
+                            subset=["target_time_utc"], keep="last"
+                        )
+                    else:
+                        psub = psub.sort_values("target_time_utc").drop_duplicates(
+                            subset=["target_time_utc"], keep="last"
+                        )
+                    if not psub.empty:
+                        latest_pred = float(psub["y_pred"].iloc[-1])
 
             cards_html.append(
                 f"""
                 <div class="card">
-                  <div class="card-title">{html.escape(city_name)} (+{horizon_h}h)</div>
+                  <div class="card-title">{html.escape(display_name)} (+{horizon_h}h)</div>
                   <div class="metric-row"><span>Latest Pred:</span><strong>{_fmt_num(latest_pred, " µg/m³")}</strong></div>
                   <div class="metric-row"><span>MAE:</span><strong>{_fmt_num(kpis.get("mae"), " µg/m³")}</strong></div>
                   <div class="metric-row"><span>RMSE:</span><strong>{_fmt_num(kpis.get("rmse"), " µg/m³")}</strong></div>
@@ -199,8 +249,8 @@ def build_static_site(
             charts_html.append(
                 f"""
                 <div class="chart-box">
-                  <h3>{html.escape(city_name)} — +{horizon_h}h Horizon</h3>
-                  {_build_svg_chart(sub, f"{city_name} +{horizon_h}h")}
+                  <h3>{html.escape(display_name)} — +{horizon_h}h Horizon</h3>
+                  {_build_svg_chart(sub, f"{display_name} +{horizon_h}h")}
                 </div>
                 """
             )
@@ -227,7 +277,8 @@ def build_static_site(
         else '<div class="banner ok">Live Open-Meteo Ledgers Active (CC BY 4.0, Keyless).</div>'
     )
     evidently_link = (
-        '<a class="btn" href="evidently_report.html" target="_blank">Open Drift &amp; Evidently HTML Report</a>'
+        '<a class="btn" href="evidently_report.html" target="_blank" rel="noopener noreferrer">'
+        "Open Drift &amp; Evidently HTML Report</a>"
         if has_evidently
         else ""
     )

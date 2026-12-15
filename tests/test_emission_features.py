@@ -195,7 +195,17 @@ def test_fire_features_are_nan_outside_hotspot_coverage() -> None:
     window_start = frame["timestamp_utc"] - pd.Timedelta(hours=3 + 48)
     inside = window_start >= coverage
     assert out.loc[~inside, "fire_count_200km_24h"].isna().all()
-    assert (out.loc[inside, "fire_count_200km_24h"] == 0).all()
+    for col in (
+        "fire_count_50km_24h",
+        "fire_count_100km_24h",
+        "fire_count_200km_24h",
+        "fire_frp_200km_24h",
+        "fire_upwind_count_200km_24h",
+        "fire_upwind_frp_200km_24h",
+        "traj_fire_count_48h",
+        "traj_fire_frp_48h",
+    ):
+        assert (out.loc[inside, col] == 0.0).all()
 
     unknown = compute_fire_features(frame, pd.DataFrame(), latitude=LAT, longitude=LON)
     assert unknown["fire_count_200km_24h"].isna().all()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -18,7 +19,10 @@ from pm25_ops.modeling.conformal import (
 )
 from pm25_ops.modeling.continuous_train import (
     _calibrate_and_check_golden_events,
+    _city_seed,
+    _cleanup_tmp_artifacts,
     _json_safe,
+    _load_city_dataset,
 )
 from pm25_ops.modeling.continuous_train import main as ct_main
 from pm25_ops.modeling.continuous_train import parse_args as ct_parse_args
@@ -279,6 +283,31 @@ def test_continuous_train_cli_skip_and_force_smoke(
 
     assert (model_dir / "registry.json").exists()
     assert not list(model_dir.rglob("*.pkl"))
+    assert not list((mlruns_dir / "_tmp_artifacts").glob("*.pkl"))
+
+
+def test_continuous_train_deterministic_seed_and_tmp_artifact_cleanup(tmp_path: Path) -> None:
+    """Synthetic city seed uses deterministic sha256 matching hourly_job, and tmp pickles are cleaned."""
+    from pm25_ops.scoring.hourly_job import _city_seed as hourly_city_seed
+
+    expected_seed = int.from_bytes(hashlib.sha256(b"42:chiang_mai").digest()[:4], "little")
+    assert _city_seed("chiang_mai") == expected_seed
+    assert _city_seed("chiang_mai") == hourly_city_seed("chiang_mai")
+    assert _city_seed("bangkok") != _city_seed("chiang_mai")
+
+    df1 = _load_city_dataset("chiang_mai", synthetic_smoke=True)
+    df2 = _load_city_dataset("chiang_mai", synthetic_smoke=True)
+    assert df1.equals(df2)
+
+    mlruns_dir = tmp_path / "mlruns"
+    tmp_art_dir = mlruns_dir / "_tmp_artifacts"
+    tmp_art_dir.mkdir(parents=True)
+    stale_pkl = tmp_art_dir / "bangkok_h6_lgbm_direct.pkl"
+    stale_pkl.write_bytes(b"stale")
+    removed = _cleanup_tmp_artifacts(str(mlruns_dir))
+    assert removed == 1
+    assert not stale_pkl.exists()
+    assert not tmp_art_dir.exists()
 
 
 def test_train_and_ct_support_all_candidates_json_safe_and_active_cities_default(
