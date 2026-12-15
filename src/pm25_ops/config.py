@@ -133,11 +133,72 @@ def load_thresholds(path: str | Path | None = None) -> ThresholdConfig:
     )
 
 
+@dataclass(frozen=True)
+class CityStations:
+    """Ground-truth monitors whose hourly median PM2.5 is a city's forecast target."""
+
+    city_id: str
+    air4thai: tuple[str, ...] = ()
+    openaq_location_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class StationTargetConfig:
+    """Station-target settings loaded from ``configs/stations.yaml``."""
+
+    cities: dict[str, CityStations]
+    aggregation: str = "median"
+    min_stations: int = 1
+    max_valid_ugm3: float = 1000.0
+
+    def __post_init__(self) -> None:
+        if self.aggregation not in {"median", "mean"}:
+            raise ValueError(f"aggregation must be 'median' or 'mean', got {self.aggregation!r}")
+        if self.min_stations < 1:
+            raise ValueError("min_stations must be >= 1")
+        if self.max_valid_ugm3 <= 0.0:
+            raise ValueError("max_valid_ugm3 must be > 0")
+
+    def for_city(self, city_id: str) -> CityStations:
+        """Return the configured stations for ``city_id`` (empty if none configured)."""
+        return self.cities.get(city_id, CityStations(city_id=city_id))
+
+
+def load_station_targets(path: str | Path | None = None) -> StationTargetConfig:
+    """Load ground-truth station mappings keyed by canonical ``city_id``."""
+    resolved = _resolve_config_path("stations.yaml", path)
+    raw = _read_yaml(resolved)
+    section = raw.get("cities") or {}
+    if not isinstance(section, dict):
+        raise ValueError(f"'cities' must be a mapping in {resolved}")
+
+    cities: dict[str, CityStations] = {}
+    for city_id, entry in section.items():
+        entry = entry or {}
+        if not isinstance(entry, dict):
+            raise ValueError(f"Station entry '{city_id}' must be a mapping")
+        cities[str(city_id)] = CityStations(
+            city_id=str(city_id),
+            air4thai=tuple(str(s).strip() for s in entry.get("air4thai") or () if str(s).strip()),
+            openaq_location_ids=tuple(int(x) for x in entry.get("openaq_location_ids") or ()),
+        )
+
+    return StationTargetConfig(
+        cities=cities,
+        aggregation=str(raw.get("aggregation", "median")),
+        min_stations=int(raw.get("min_stations", 1)),
+        max_valid_ugm3=float(raw.get("max_valid_ugm3", 1000.0)),
+    )
+
+
 __all__ = [
     "DEFAULT_CITY",
     "DEFAULT_HORIZONS",
     "CityConfig",
+    "CityStations",
+    "StationTargetConfig",
     "ThresholdConfig",
     "load_cities",
+    "load_station_targets",
     "load_thresholds",
 ]

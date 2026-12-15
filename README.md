@@ -60,11 +60,19 @@ cp .env.example .env
 pytest tests/test_schemas.py tests/test_leakage.py -v
 ```
 
-### 4. Run One-Time Bangkok 2-Year Backfill (1 req/s Pacing)
+### 4. Run One-Time Bangkok Backfill: CAMS + Weather, Then Station Ground Truth
 
 ```bash
 python -m pm25_ops.ingestion.open_meteo --city bangkok --days 730 --pace-sec 1.0
+python -m pm25_ops.ingestion.stations backfill --city bangkok --days 75
+python -m pm25_ops.ingestion.stations build-dataset --city bangkok
 ```
+
+The forecast **target is measured PM2.5**: the hourly median across the Thai PCD
+reference monitors listed in [`configs/stations.yaml`](configs/stations.yaml).
+CAMS stays in the model as a covariate and as the `SS_CAMS` reference forecast.
+`build-dataset` writes `data/processed/bangkok.parquet`, which the training,
+multi-city, and continuous-training CLIs read. See *Ground-Truth Station Target* below.
 
 ### 5. Train & Benchmark Baselines + LightGBM in MLflow
 
@@ -180,8 +188,40 @@ python -m pm25_ops.modeling.continuous_train --cities bangkok chiang_mai --horiz
 - **MLflow Model Registry Promotion & Rollback (`pm25_ops.modeling.registry`)**: Registers each retrained candidate under alias `Challenger`, validates against Golden Reference Events and `SS_CAMS > 0` / MAE gates, promotes to `Champion` (preserving the prior model as `PreviousChampion`), and supports instant one-call rollback via `rollback_to_previous_champion()`.
 - **Scheduled CT Workflow**: `.github/workflows/continuous_train.yml` runs a daily drift-gate check (`30 2 * * *`), a monthly safe refresh (`0 3 1 * *`), and manual `workflow_dispatch` (`force_retrain`).
 
-### 3. Optional Ground-Truth Calibration (OpenAQ v3 / Air4Thai)
+### 3. Ground-Truth Station Target (Air4Thai / OpenAQ)
 
-`pm25_ops.ingestion.openaq_air4thai` provides non-blocking station calibration clients for:
-- **OpenAQ API v3** (`OPENAQ_API_KEY` via `X-API-Key`, rate-limit header awareness, plus keyless `s3://openaq-data-archive/` bulk archive URIs).
-- **Air4Thai PCD Thailand** (keyless live snapshot with automatic `-1 -> NaN` missing-value sentinel coercion and resilient timeout/TLS handling).
+Training, hourly scoring, alerts, reconciliation and drift all use **measured
+station PM2.5**, not the CAMS model value (`pm25_ops.ingestion.stations`).
+
+- **Target definition**: hourly median of Thai PCD reference monitors (Air4Thai
+  `stationType: GROUND`) per city in `configs/stations.yaml`. BMA (`bkp*`) and
+  mobile (`o*`) units are excluded. Hours with fewer than `min_stations` readings
+  have no target.
+- **Primary feed — Air4Thai history** (`Air4ThaiClient.fetch_history`, keyless):
+  hourly values, local Bangkok time converted to UTC, about **75 days of
+  retention**. The hourly job pulls the last 10 days on every run for lag
+  features. Note that the Air4Thai *snapshot* endpoint reports a 24-hour mean,
+  not an hourly value.
+- **Multi-year history — OpenAQ archive** (keyless HTTPS reads of
+  `s3://openaq-data-archive/`): needs each monitor's OpenAQ location ID. Find
+  them once with a free key, add them to `openaq_location_ids`, then backfill:
+  ```bash
+  OPENAQ_API_KEY=... python -m pm25_ops.ingestion.stations discover-openaq --city bangkok
+  python -m pm25_ops.ingestion.stations backfill --city bangkok --days 730 --source openaq
+  ```
+  Air4Thai wins wherever both sources cover the same hour, so a monitor is never
+  counted twice.
+- **CAMS as a feature**: `cams_pm2_5` (CAMS at each hour) yields
+  `cams_pm2_5_forecast` (CAMS at the target hour), `cams_pm2_5_current`, and a
+  causal station-minus-CAMS bias (`station_cams_bias_current`, 24h rolling mean).
+- **Gaps**: station outages of 3 hours or less are linearly interpolated for lag
+  features only. Interpolated hours are never used as training targets or
+  reconciliation actuals. Longer outages stay missing.
+- **Fallbacks and legacy mode**: if no station data arrives for a city, the
+  hourly job warns and scores that city on CAMS, and those predictions are not
+  reconciled. `--target-source cams` (hourly job) and `build-dataset
+  --target-source cams` reproduce the old CAMS-as-target behaviour.
+- **TLS caveat**: Air4Thai's history host serves an incomplete certificate chain
+  that OpenSSL rejects. Like the existing snapshot client, the history client
+  retries once without verification (read-only public data, no credentials)
+  and logs a warning.

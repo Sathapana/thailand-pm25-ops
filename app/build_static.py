@@ -280,7 +280,7 @@ def build_static_site(
     <div class="grid-cards">
       {"".join(cards_html)}
     </div>
-    <div class="legend">Legend: <strong>Black</strong> = Actual PM2.5 &bull; <strong style="color:#2563eb">Blue</strong> = Model Prediction &bull; <strong style="color:#64748b">Dashed Gray</strong> = Raw CAMS Global</div>
+    <div class="legend">Legend: <strong>Black</strong> = Actual PM2.5 (Thai PCD station median) &bull; <strong style="color:#2563eb">Blue</strong> = Model Prediction &bull; <strong style="color:#64748b">Dashed Gray</strong> = Raw CAMS Global</div>
     <div class="grid-charts">
       {"".join(charts_html)}
     </div>

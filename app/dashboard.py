@@ -605,7 +605,7 @@ def _render_prediction_chart(st: Any, plot_df: pd.DataFrame, city_label: str, ho
                 x=chart_df["target_time_utc"],
                 y=chart_df["y_actual"],
                 mode="lines",
-                name="Actual PM2.5",
+                name="Actual PM2.5 (PCD stations)",
                 line={"color": "#1f2937", "width": 2.4},
             )
         )

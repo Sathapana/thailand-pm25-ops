@@ -22,7 +22,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from pm25_ops.features.pipeline import build_features, get_feature_columns
+from pm25_ops.config import StationTargetConfig, load_station_targets
+from pm25_ops.features.pipeline import (
+    build_features,
+    get_feature_columns,
+    interpolate_short_gaps,
+)
 from pm25_ops.ingestion.open_meteo import (
     AIR_QUALITY_VARIABLES,
     WEATHER_VARIABLES,
@@ -30,6 +35,7 @@ from pm25_ops.ingestion.open_meteo import (
     load_city_coordinates,
 )
 from pm25_ops.ingestion.schemas import AirQualitySchema, PredictionSchema, WeatherSchema
+from pm25_ops.ingestion.stations import fetch_city_station_history
 from pm25_ops.monitoring.alerts import AlertEngine
 from pm25_ops.storage.duckdb_store import DuckDBStore
 
@@ -39,6 +45,9 @@ OPEN_METEO_DAILY_CAP: int = 10_000
 OPEN_METEO_MONTHLY_CAP: int = 310_000
 BUDGET_GATE_PCT: float = 20.0
 DEFAULT_SYNTHETIC_AS_OF_UTC: str = "2025-01-24T12:00:00Z"
+# Station history pulled each run: 168h lags + 48h issue lookback + slack.
+DEFAULT_STATION_HISTORY_DAYS: int = 10
+MAX_STATION_GAP_FILL_HOURS: int = 3
 
 
 @dataclass(frozen=True)
@@ -54,6 +63,9 @@ class HourlyJobResult:
     predictions_upserted: int
     reconciled_rows: int
     alert_episodes: int
+    target_source: str
+    station_rows_upserted: int
+    city_target_sources: dict[str, str]
     duckdb_path: Path
     ledger_dir: Path
     quota_status: dict[str, Any]
@@ -360,6 +372,7 @@ def _build_city_predictions(
         feats = feats[
             (feats["forecast_issue_time_utc"] >= cutoff_issue)
             & (feats["forecast_issue_time_utc"] <= as_of_utc)
+            & feats["pm2_5_current"].notna()
         ].copy()
         if feats.empty:
             continue
@@ -396,6 +409,50 @@ def _build_city_predictions(
     return PredictionSchema.validate(combined)
 
 
+def synthetic_station_rows(aq_full: pd.DataFrame, *, as_of_utc: pd.Timestamp) -> pd.DataFrame:
+    """Offline stand-in for Air4Thai: one synthetic monitor reporting the true series."""
+    past = aq_full[aq_full["timestamp_utc"] <= as_of_utc]
+    return pd.DataFrame(
+        {
+            "city_id": past["city_id"].astype(str).to_numpy(),
+            "station_id": "synthetic_" + past["city_id"].astype(str).to_numpy(),
+            "source": "air4thai",
+            "timestamp_utc": pd.to_datetime(past["timestamp_utc"], utc=True).to_numpy(),
+            "pm2_5": past["pm2_5"].astype(float).to_numpy(),
+        }
+    )
+
+
+def build_station_observation_frame(
+    station_target: pd.DataFrame,
+    *,
+    city_id: str,
+    cams_lookup: pd.Series,
+    as_of_utc: pd.Timestamp,
+    max_gap_fill_hours: int = MAX_STATION_GAP_FILL_HOURS,
+) -> pd.DataFrame:
+    """Contiguous hourly frame of station ``pm2_5`` (<= as_of) with ``cams_pm2_5`` alongside.
+
+    Short station gaps are linearly interpolated so lag features stay defined;
+    reconciliation always uses the raw station target, never these filled values.
+    """
+    target = station_target[station_target["timestamp_utc"] <= as_of_utc]
+    if target.empty:
+        return pd.DataFrame()
+    grid = pd.date_range(
+        start=target["timestamp_utc"].min(), end=as_of_utc, freq="h", tz="UTC"
+    )
+    frame = pd.DataFrame({"timestamp_utc": grid}).merge(
+        target[["timestamp_utc", "pm2_5"]], on="timestamp_utc", how="left"
+    )
+    frame["pm2_5"] = interpolate_short_gaps(frame["pm2_5"], int(max_gap_fill_hours))
+    frame["city_id"] = city_id
+    lookup = cams_lookup.copy()
+    lookup.index = pd.to_datetime(lookup.index, utc=True)
+    frame["cams_pm2_5"] = frame["timestamp_utc"].map(lookup).astype(float)
+    return frame
+
+
 def run_hourly_job(
     *,
     cities: Sequence[str] = ("bangkok", "chiang_mai"),
@@ -407,6 +464,9 @@ def run_hourly_job(
     synthetic_smoke: bool = False,
     as_of_utc: datetime | str | pd.Timestamp | None = None,
     pace_sec: float = 1.0,
+    target_source: str = "station",
+    stations_config_path: str | Path | None = None,
+    station_history_days: int = DEFAULT_STATION_HISTORY_DAYS,
 ) -> HourlyJobResult:
     """Execute the end-to-end hourly scoring, reconciliation, alert, and Parquet ledger job."""
     city_list = tuple(str(c).strip().lower() for c in cities)
@@ -415,6 +475,11 @@ def run_hourly_job(
         raise ValueError("At least one city must be specified.")
     if not horizon_list:
         raise ValueError("At least one horizon must be specified.")
+    if target_source not in {"station", "cams"}:
+        raise ValueError(f"target_source must be 'station' or 'cams', got {target_source!r}")
+    station_cfg: StationTargetConfig | None = (
+        load_station_targets(stations_config_path) if target_source == "station" else None
+    )
 
     resolved_as_of = _parse_utc_timestamp(
         as_of_utc if as_of_utc is not None else (DEFAULT_SYNTHETIC_AS_OF_UTC if synthetic_smoke else None)
@@ -430,6 +495,8 @@ def run_hourly_job(
     total_aq_upserted = 0
     total_wx_upserted = 0
     total_preds_upserted = 0
+    total_station_upserted = 0
+    city_target_sources: dict[str, str] = {}
     weighted_calls_used = 0.0
     alert_input_frames: list[pd.DataFrame] = []
 
@@ -467,8 +534,47 @@ def run_hourly_job(
                     total_aq_upserted += store.upsert_air_quality(
                         aq_actuals, default_source="open_meteo_aq", validate=True
                     )
+
+                # Observation frame driving lag features and alerts: station ground
+                # truth when available, CAMS (legacy) otherwise.
+                obs_frame = aq_actuals
+                city_source = "cams"
+                if station_cfg is not None:
+                    if synthetic_smoke:
+                        station_rows = synthetic_station_rows(aq_full, as_of_utc=resolved_as_of)
+                    else:
+                        station_rows = fetch_city_station_history(
+                            city_id,
+                            (resolved_as_of - pd.Timedelta(days=station_history_days)).date(),
+                            resolved_as_of.date(),
+                            station_config=station_cfg,
+                        )
+                    total_station_upserted += store.upsert_station_pm25(station_rows)
+                    station_target = store.query_city_station_target(
+                        city_id,
+                        min_stations=station_cfg.min_stations,
+                        aggregation=station_cfg.aggregation,
+                    )
+                    station_obs = build_station_observation_frame(
+                        station_target,
+                        city_id=city_id,
+                        cams_lookup=cams_lookup,
+                        as_of_utc=resolved_as_of,
+                    )
+                    if not station_obs.empty and station_obs["pm2_5"].notna().any():
+                        obs_frame = station_obs
+                        city_source = "station"
+                    else:
+                        logger.warning(
+                            "No station PM2.5 for %s up to %s; scoring on CAMS values instead"
+                            " (these predictions will not be reconciled against stations).",
+                            city_id,
+                            resolved_as_of.isoformat(),
+                        )
+                city_target_sources[city_id] = city_source
+                if not obs_frame.empty:
                     alert_input_frames.append(
-                        aq_actuals[["city_id", "timestamp_utc", "pm2_5"]].copy()
+                        obs_frame.dropna(subset=["pm2_5"])[["city_id", "timestamp_utc", "pm2_5"]].copy()
                     )
 
                 if not wx_df.empty:
@@ -478,7 +584,7 @@ def run_hourly_job(
 
                 preds_df = _build_city_predictions(
                     city_id=city_id,
-                    aq_actuals=aq_actuals,
+                    aq_actuals=obs_frame,
                     wx_df=wx_df,
                     cams_lookup=cams_lookup,
                     horizons=horizon_list,
@@ -496,6 +602,9 @@ def run_hourly_job(
         reconciled_df = store.reconcile_predictions_with_actuals(
             aq_source="open_meteo_aq",
             as_of_utc=resolved_as_of,
+            target_source=target_source,
+            min_stations=station_cfg.min_stations if station_cfg else 1,
+            aggregation=station_cfg.aggregation if station_cfg else "median",
         )
 
         # Evaluate alert episodes across recent realized observations
@@ -523,6 +632,12 @@ def run_hourly_job(
             store.export_partitioned_parquet("predictions_hourly", partitioned_dir)
         if total_aq_upserted > 0:
             store.export_partitioned_parquet("air_quality_hourly", partitioned_dir)
+        if total_station_upserted > 0:
+            store.export_partitioned_parquet("station_pm25_hourly", partitioned_dir)
+            store.query_city_station_target(
+                min_stations=station_cfg.min_stations if station_cfg else 1,
+                aggregation=station_cfg.aggregation if station_cfg else "median",
+            ).to_parquet(out_ledger_dir / "station_target.parquet", index=False)
 
     quota_status = compute_quota_status(
         cities=city_list,
@@ -545,17 +660,23 @@ def run_hourly_job(
         predictions_upserted=total_preds_upserted,
         reconciled_rows=len(reconciled_df),
         alert_episodes=len(alerts_df),
+        target_source=target_source,
+        station_rows_upserted=total_station_upserted,
+        city_target_sources=city_target_sources,
         duckdb_path=db_path,
         ledger_dir=out_ledger_dir,
         quota_status=quota_status,
     )
     logger.info(
-        "Hourly job (%s) complete as_of=%s | cities=%s | aq=%d wx=%d preds=%d reconciled=%d alerts=%d | daily_quota=%.2f%%",
+        "Hourly job (%s, target=%s) complete as_of=%s | cities=%s | aq=%d wx=%d stations=%d"
+        " preds=%d reconciled=%d alerts=%d | daily_quota=%.2f%%",
         result.mode,
+        result.target_source,
         result.as_of_utc.isoformat(),
         ",".join(result.cities),
         result.aq_rows_upserted,
         result.weather_rows_upserted,
+        result.station_rows_upserted,
         result.predictions_upserted,
         result.reconciled_rows,
         result.alert_episodes,
@@ -618,6 +739,24 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run end-to-end offline using deterministic synthetic multi-city data.",
     )
+    parser.add_argument(
+        "--target-source",
+        choices=("station", "cams"),
+        default="station",
+        help="Ground truth for features, alerts and reconciliation: Thai PCD station"
+        " median (default) or legacy CAMS model values.",
+    )
+    parser.add_argument(
+        "--stations-config",
+        default=None,
+        help="Path to stations YAML (default: configs/stations.yaml).",
+    )
+    parser.add_argument(
+        "--station-history-days",
+        type=int,
+        default=DEFAULT_STATION_HISTORY_DAYS,
+        help="Days of Air4Thai history fetched each run for lag features (default: 10).",
+    )
     return parser
 
 
@@ -637,6 +776,9 @@ def main(argv: list[str] | None = None) -> int:
         synthetic_smoke=args.synthetic_smoke,
         as_of_utc=args.as_of_utc,
         pace_sec=args.pace_sec,
+        target_source=args.target_source,
+        stations_config_path=args.stations_config,
+        station_history_days=args.station_history_days,
     )
     print(
         json.dumps(
@@ -650,6 +792,9 @@ def main(argv: list[str] | None = None) -> int:
                 "predictions_upserted": result.predictions_upserted,
                 "reconciled_rows": result.reconciled_rows,
                 "alert_episodes": result.alert_episodes,
+                "target_source": result.target_source,
+                "station_rows_upserted": result.station_rows_upserted,
+                "city_target_sources": result.city_target_sources,
                 "daily_quota_pct": result.quota_status["daily_quota_pct"],
                 "ledger_dir": str(result.ledger_dir),
             }

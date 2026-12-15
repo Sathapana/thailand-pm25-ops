@@ -11,6 +11,7 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
+from pm25_ops.features.pipeline import interpolate_short_gaps
 from pm25_ops.ingestion.schemas import (
     AIR_QUALITY_VARIABLES,
     WEATHER_VARIABLES,
@@ -23,7 +24,53 @@ _ALLOWED_TABLES: dict[str, str] = {
     "air_quality_hourly": "timestamp_utc",
     "weather_hourly": "timestamp_utc",
     "predictions_hourly": "forecast_issue_time_utc",
+    "station_pm25_hourly": "timestamp_utc",
 }
+
+TARGET_SOURCES: tuple[str, ...] = ("station", "cams")
+
+# Air4Thai is the primary ground-truth feed; the OpenAQ archive mirrors the same PCD
+# monitors and only fills hours Air4Thai cannot provide (older than its ~75-day window).
+_STATION_SOURCE_PRIORITY_SQL = (
+    "CASE WHEN source = 'air4thai' THEN 0 WHEN source = 'openaq_archive' THEN 1 ELSE 2 END"
+)
+
+
+def _city_station_target_cte(aggregation: str) -> str:
+    """SQL CTE yielding one ground-truth PM2.5 row per (city_id, timestamp_utc).
+
+    Takes the per-source median (or mean) over valid station readings, keeps hours
+    with at least ``min_stations`` stations (bound as the first parameter), then picks
+    the highest-priority source per hour so the same monitor is never double-counted.
+    """
+    agg_fn = "median" if aggregation == "median" else "avg"
+    return f"""
+        per_source AS (
+            SELECT
+                city_id,
+                timestamp_utc,
+                source,
+                {agg_fn}(pm2_5) AS pm2_5,
+                COUNT(pm2_5) AS n_stations
+            FROM station_pm25_hourly
+            WHERE pm2_5 IS NOT NULL
+            GROUP BY city_id, timestamp_utc, source
+            HAVING COUNT(pm2_5) >= ?
+        ),
+        city_target AS (
+            SELECT city_id, timestamp_utc, pm2_5, n_stations, source AS target_source
+            FROM (
+                SELECT
+                    *,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY city_id, timestamp_utc
+                        ORDER BY {_STATION_SOURCE_PRIORITY_SQL}
+                    ) AS rn
+                FROM per_source
+            )
+            WHERE rn = 1
+        )
+    """
 
 
 def _ensure_utc_series(series: pd.Series) -> pd.Series:
@@ -124,6 +171,162 @@ class DuckDBStore:
             );
             """
         )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS station_pm25_hourly (
+                city_id VARCHAR NOT NULL,
+                station_id VARCHAR NOT NULL,
+                source VARCHAR NOT NULL,
+                timestamp_utc TIMESTAMPTZ NOT NULL,
+                pm2_5 DOUBLE,
+                ingested_at_utc TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (city_id, station_id, source, timestamp_utc)
+            );
+            """
+        )
+
+    def upsert_station_pm25(self, df: pd.DataFrame) -> int:
+        """Idempotently UPSERT long-format station PM2.5 rows.
+
+        Expects ``city_id``, ``station_id``, ``source``, ``timestamp_utc`` and ``pm2_5``.
+        ``pm2_5`` may be ``NaN`` (a reported-but-missing hour); such rows are kept so
+        a later valid reading can overwrite them, and are ignored by aggregation.
+        """
+        if df.empty:
+            return 0
+        required = ["city_id", "station_id", "source", "timestamp_utc", "pm2_5"]
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise KeyError(f"Station PM2.5 frame is missing columns: {missing}")
+        stage = df[required].copy()
+        stage["city_id"] = stage["city_id"].astype(str)
+        stage["station_id"] = stage["station_id"].astype(str)
+        stage["source"] = stage["source"].astype(str)
+        stage["timestamp_utc"] = _ensure_utc_series(stage["timestamp_utc"])
+        stage["pm2_5"] = pd.to_numeric(stage["pm2_5"], errors="coerce").astype(float)
+        if (stage["pm2_5"].dropna() < 0).any():
+            raise ValueError("Station pm2_5 must be non-negative (coerce sentinels before upsert).")
+        stage["ingested_at_utc"] = datetime.now(UTC)
+        stage = stage.drop_duplicates(
+            subset=["city_id", "station_id", "source", "timestamp_utc"], keep="last"
+        )
+
+        self.conn.register("_st_stage", stage)
+        try:
+            self.conn.execute(
+                """
+                INSERT INTO station_pm25_hourly (
+                    city_id, station_id, source, timestamp_utc, pm2_5, ingested_at_utc
+                )
+                SELECT city_id, station_id, source, timestamp_utc, pm2_5, ingested_at_utc
+                FROM _st_stage
+                ON CONFLICT (city_id, station_id, source, timestamp_utc) DO UPDATE SET
+                    pm2_5 = COALESCE(EXCLUDED.pm2_5, station_pm25_hourly.pm2_5),
+                    ingested_at_utc = EXCLUDED.ingested_at_utc;
+                """
+            )
+        finally:
+            self.conn.unregister("_st_stage")
+        return len(stage)
+
+    def query_station_pm25(self, city_id: str | None = None) -> pd.DataFrame:
+        """Return raw station rows, optionally for one city."""
+        where = "WHERE city_id = ?" if city_id is not None else ""
+        params: list[object] = [city_id] if city_id is not None else []
+        df = self.conn.execute(
+            f"""
+            SELECT * FROM station_pm25_hourly {where}
+            ORDER BY city_id, timestamp_utc, source, station_id
+            """,
+            params,
+        ).fetchdf()
+        return _normalize_utc_columns(df, ("timestamp_utc", "ingested_at_utc"))
+
+    def query_city_station_target(
+        self,
+        city_id: str | None = None,
+        *,
+        min_stations: int = 1,
+        aggregation: str = "median",
+    ) -> pd.DataFrame:
+        """Return the hourly city ground-truth target built from station readings.
+
+        Columns: ``city_id``, ``timestamp_utc``, ``pm2_5``, ``n_stations``, ``target_source``.
+        """
+        params: list[object] = [int(min_stations)]
+        where = ""
+        if city_id is not None:
+            where = "WHERE city_id = ?"
+            params.append(city_id)
+        df = self.conn.execute(
+            f"""
+            WITH {_city_station_target_cte(aggregation)}
+            SELECT * FROM city_target {where}
+            ORDER BY city_id, timestamp_utc
+            """,
+            params,
+        ).fetchdf()
+        return _normalize_utc_columns(df, ("timestamp_utc",))
+
+    def build_training_frame(
+        self,
+        city_id: str,
+        *,
+        target_source: str = "station",
+        aq_source: str = "open_meteo_aq",
+        weather_source: str = "open_meteo_historical_forecast",
+        min_stations: int = 1,
+        aggregation: str = "median",
+        max_interpolate_hours: int = 3,
+    ) -> pd.DataFrame:
+        """Assemble a contiguous hourly training frame for one city.
+
+        With ``target_source="station"`` the ``pm2_5`` column is the station
+        ground truth and the CAMS value at each hour is kept as ``cams_pm2_5``
+        (``build_features`` turns it into the target-hour CAMS forecast and a
+        station-minus-CAMS bias feature). Station gaps of at most
+        ``max_interpolate_hours`` are linearly interpolated; longer gaps stay
+        ``NaN`` and are dropped at training time. With ``target_source="cams"``
+        the legacy CAMS-as-target frame is returned unchanged.
+        """
+        if target_source not in TARGET_SOURCES:
+            raise ValueError(f"target_source must be one of {TARGET_SOURCES}, got {target_source!r}")
+
+        base = self.point_in_time_join(city_id, aq_source=aq_source, weather_source=weather_source)
+        if target_source == "cams" or base.empty:
+            if not base.empty:
+                base["target_source"] = "cams"
+            return base
+
+        station = self.query_city_station_target(
+            city_id, min_stations=min_stations, aggregation=aggregation
+        )
+        if station.empty:
+            return pd.DataFrame()
+
+        base = base.rename(columns={"pm2_5": "cams_pm2_5"})
+        # Contiguous hourly grid over the overlap of CAMS/weather and station coverage so
+        # row-shift lags in build_features equal true hour offsets.
+        start = max(base["timestamp_utc"].min(), station["timestamp_utc"].min())
+        end = min(base["timestamp_utc"].max(), station["timestamp_utc"].max())
+        if start > end:
+            return pd.DataFrame()
+        grid = pd.DataFrame(
+            {"timestamp_utc": pd.date_range(start=start, end=end, freq="h", tz="UTC")}
+        )
+        frame = grid.merge(base, on="timestamp_utc", how="left").merge(
+            station[["timestamp_utc", "pm2_5", "n_stations", "target_source"]],
+            on="timestamp_utc",
+            how="left",
+        )
+        frame["city_id"] = city_id
+        frame["pm2_5_is_interpolated"] = frame["pm2_5"].isna()
+        frame["pm2_5"] = interpolate_short_gaps(frame["pm2_5"], int(max_interpolate_hours))
+        frame["pm2_5_is_interpolated"] = frame["pm2_5_is_interpolated"] & frame["pm2_5"].notna()
+        frame["target_source"] = frame["target_source"].fillna(
+            frame["pm2_5_is_interpolated"].map({True: "interpolated", False: None})
+        )
+        return frame.reset_index(drop=True)
 
     def upsert_air_quality(
         self,
@@ -435,14 +638,28 @@ class DuckDBStore:
         city_id: str | None = None,
         aq_source: str = "open_meteo_aq",
         as_of_utc: datetime | str | None = None,
+        target_source: str = "cams",
+        min_stations: int = 1,
+        aggregation: str = "median",
     ) -> pd.DataFrame:
         """Point-in-time reconciliation of issued predictions against realized actuals.
 
-        Joins ``predictions_hourly`` to ``air_quality_hourly`` on
-        ``(city_id, target_time_utc = timestamp_utc)`` enforcing
+        ``target_source="station"`` scores predictions against the station ground
+        truth (``query_city_station_target``); ``"cams"`` keeps the legacy join to
+        ``air_quality_hourly`` (CAMS model values). Both enforce
         ``forecast_issue_time_utc < target_time_utc`` and (when supplied)
         ``target_time_utc <= as_of_utc``.
         """
+        if target_source not in TARGET_SOURCES:
+            raise ValueError(f"target_source must be one of {TARGET_SOURCES}, got {target_source!r}")
+        if target_source == "station":
+            return self._reconcile_against_stations(
+                city_id=city_id,
+                as_of_utc=as_of_utc,
+                min_stations=min_stations,
+                aggregation=aggregation,
+            )
+
         clauses = [
             "aq.source = ?",
             "p.forecast_issue_time_utc < p.target_time_utc",
@@ -480,6 +697,49 @@ class DuckDBStore:
             df,
             ("forecast_issue_time_utc", "target_time_utc"),
         )
+
+    def _reconcile_against_stations(
+        self,
+        *,
+        city_id: str | None,
+        as_of_utc: datetime | str | None,
+        min_stations: int,
+        aggregation: str,
+    ) -> pd.DataFrame:
+        clauses = ["p.forecast_issue_time_utc < p.target_time_utc"]
+        params: list[object] = [int(min_stations)]
+        if city_id is not None:
+            clauses.append("p.city_id = ?")
+            params.append(city_id)
+        if as_of_utc is not None:
+            clauses.append("p.target_time_utc <= ?")
+            params.append(pd.Timestamp(as_of_utc).tz_convert("UTC").to_pydatetime())
+
+        sql = f"""
+            WITH {_city_station_target_cte(aggregation)}
+            SELECT
+                p.city_id,
+                p.forecast_issue_time_utc,
+                p.target_time_utc,
+                p.horizon_h,
+                p.model_name,
+                p.y_pred,
+                p.cams_pm2_5_forecast,
+                p.y_pred_lower,
+                p.y_pred_upper,
+                t.pm2_5 AS y_actual,
+                (t.pm2_5 - p.y_pred) AS residual,
+                t.n_stations,
+                t.target_source AS actual_source
+            FROM predictions_hourly AS p
+            INNER JOIN city_target AS t
+                ON p.city_id = t.city_id
+               AND p.target_time_utc = t.timestamp_utc
+            WHERE {' AND '.join(clauses)}
+            ORDER BY p.city_id, p.target_time_utc, p.horizon_h, p.model_name;
+        """
+        df = self.conn.execute(sql, params).fetchdf()
+        return _normalize_utc_columns(df, ("forecast_issue_time_utc", "target_time_utc"))
 
     def export_partitioned_parquet(
         self,

@@ -23,6 +23,17 @@ ROLLING_WINDOWS: tuple[int, ...] = (6, 24)
 CAMS_COL: str = "cams_pm2_5_forecast"
 TARGET_COL: str = "target_pm2_5"
 CAMS_RESIDUAL_COL: str = "target_cams_residual"
+# CAMS PM2.5 valid at each row's own timestamp (station-target frames carry this
+# alongside the station ``pm2_5``).
+CAMS_RAW_COL: str = "cams_pm2_5"
+INTERPOLATED_FLAG_COL: str = "pm2_5_is_interpolated"
+
+# Emitted only when ``cams_pm2_5`` is present (station ground-truth target).
+STATION_CAMS_FEATURE_COLUMNS: tuple[str, ...] = (
+    "cams_pm2_5_current",
+    "station_cams_bias_current",
+    "station_cams_bias_roll_mean_24h",
+)
 
 WEATHER_FEATURE_COLUMNS: tuple[str, ...] = (
     "temperature_2m",
@@ -133,7 +144,49 @@ def get_feature_columns(df: pd.DataFrame, include_cams: bool = True) -> list[str
     cols = [c for c in CORE_FEATURE_COLUMNS if c in df.columns]
     if include_cams and CAMS_COL in df.columns:
         cols.append(CAMS_COL)
+    if include_cams:
+        cols.extend(c for c in STATION_CAMS_FEATURE_COLUMNS if c in df.columns)
     return cols
+
+
+def interpolate_short_gaps(series: pd.Series, max_gap_hours: int) -> pd.Series:
+    """Linearly fill interior NaN runs of at most ``max_gap_hours``; leave longer runs NaN.
+
+    (``Series.interpolate(limit=n)`` would partially fill the first ``n`` hours of a
+    long outage, inventing values deep inside it.)
+    """
+    values = series.astype(float)
+    if max_gap_hours <= 0 or not values.isna().any():
+        return values
+    is_na = values.isna()
+    run_id = (is_na != is_na.shift()).cumsum()
+    run_len = is_na.groupby(run_id).transform("sum")
+    filled = values.interpolate(method="linear", limit_area="inside")
+    return filled.where(~is_na | (run_len <= int(max_gap_hours)))
+
+
+def select_trainable_rows(feat_df: pd.DataFrame) -> pd.DataFrame:
+    """Keep rows usable for fitting and fair model comparison.
+
+    Drops rows with no target, no current observation (persistence would be
+    undefined), and, for station-target frames, no CAMS forecast (so every model,
+    including ``raw_cams``, is scored on the same hours and SS_CAMS is defined).
+    """
+    subset = [TARGET_COL]
+    if "pm2_5_current" in feat_df.columns:
+        subset.append("pm2_5_current")
+    if CAMS_RAW_COL in feat_df.columns and CAMS_COL in feat_df.columns:
+        subset.append(CAMS_COL)
+    return feat_df.dropna(subset=subset).reset_index(drop=True)
+
+
+def describe_target_source(raw_df: pd.DataFrame) -> str:
+    """Label the ground truth a raw frame carries: ``station``, ``cams`` or ``synthetic``."""
+    if CAMS_RAW_COL in raw_df.columns:
+        return "station"
+    if "target_source" in raw_df.columns:
+        return "cams"
+    return "synthetic"
 
 
 def build_features(
@@ -227,6 +280,23 @@ def build_features(
         work[f"pm2_5_roll_mean_{window}h"] = roll_mean.astype(float)
         work[f"pm2_5_roll_std_{window}h"] = roll_std.astype(float)
 
+    # 1b. Station-target frames: CAMS as covariate + reference forecast.
+    # ``cams_pm2_5`` holds the CAMS value valid at each row's timestamp. The value at
+    # the target hour is treated as the CAMS forecast for t + h, issued by t (a
+    # declared known-future input, like the weather forecast). The station-minus-CAMS
+    # bias uses only hours <= t.
+    if CAMS_RAW_COL in work.columns:
+        cams_raw = work[CAMS_RAW_COL].astype(float)
+        if CAMS_COL not in work.columns:
+            work[CAMS_COL] = work.groupby("city_id", sort=False)[CAMS_RAW_COL].shift(
+                -int(horizon_h)
+            ).astype(float)
+        work["cams_pm2_5_current"] = cams_raw
+        work["station_cams_bias_current"] = work["pm2_5"].astype(float) - cams_raw
+        work["station_cams_bias_roll_mean_24h"] = work.groupby("city_id", sort=False)[
+            "station_cams_bias_current"
+        ].transform(lambda s: s.rolling(window=24, min_periods=1).mean()).astype(float)
+
     # 2. Deterministic Asia/Bangkok calendar features for target_time_utc (zero future data leakage)
     target_bkk = _to_bangkok_tz(work["target_time_utc"])
     hour = target_bkk.dt.hour.astype(float)
@@ -253,6 +323,16 @@ def build_features(
     # 4. Target & CAMS residual target (training/evaluation columns only)
     if include_target:
         work[TARGET_COL] = grouped_pm25.shift(-int(horizon_h)).astype(float)
+        if INTERPOLATED_FLAG_COL in work.columns:
+            # Gap-filled hours may feed lag features but are never scored as truth.
+            target_is_filled = (
+                work[INTERPOLATED_FLAG_COL]
+                .astype(bool)
+                .groupby(work["city_id"], sort=False)
+                .shift(-int(horizon_h), fill_value=False)
+                .astype(bool)
+            )
+            work.loc[target_is_filled, TARGET_COL] = np.nan
         if CAMS_COL in work.columns:
             work[CAMS_RESIDUAL_COL] = work[TARGET_COL] - work[CAMS_COL].astype(float)
         else:

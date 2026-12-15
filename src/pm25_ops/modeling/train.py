@@ -24,7 +24,9 @@ from pm25_ops.features.pipeline import (
     CAMS_COL,
     TARGET_COL,
     build_features,
+    describe_target_source,
     get_feature_columns,
+    select_trainable_rows,
 )
 from pm25_ops.modeling.baselines import (
     PersistenceBaseline,
@@ -297,7 +299,8 @@ def train_and_evaluate_horizon(
 ) -> dict[str, Any]:
     """Run expanding-window CV across all baselines and LightGBM modes for one horizon."""
     feat_df = build_features(raw_df, horizon_h=horizon_h, include_target=True)
-    feat_df = feat_df.dropna(subset=[TARGET_COL]).reset_index(drop=True)
+    feat_df = select_trainable_rows(feat_df)
+    target_source = describe_target_source(raw_df)
     feature_cols = get_feature_columns(feat_df, include_cams=True)
     has_cams = CAMS_COL in feat_df.columns and feat_df[CAMS_COL].notna().all()
 
@@ -353,6 +356,7 @@ def train_and_evaluate_horizon(
                 "model_name": model_name,
                 "n_splits": len(folds),
                 "n_features": len(feature_cols),
+                "target_source": target_source,
             },
             metrics=metrics,
             artifact_obj=None,
@@ -375,6 +379,7 @@ def train_and_evaluate_horizon(
             "model_name": winner_name,
             "feature_cols": ",".join(feature_cols),
             "stage": "final_fit",
+            "target_source": target_source,
         },
         metrics=cv_results[winner_name]["metrics"],
         artifact_obj=winner_model,
@@ -387,6 +392,7 @@ def train_and_evaluate_horizon(
         "n_folds": len(folds),
         "winner_model": winner_name,
         "winner_run_id": winner_run_id,
+        "target_source": target_source,
         "cv_results": cv_results,
     }
 

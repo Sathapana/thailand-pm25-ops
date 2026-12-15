@@ -21,7 +21,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from pm25_ops.features.pipeline import CAMS_COL, TARGET_COL, build_features, get_feature_columns
+from pm25_ops.features.pipeline import (
+    CAMS_COL,
+    TARGET_COL,
+    build_features,
+    get_feature_columns,
+    select_trainable_rows,
+)
 from pm25_ops.modeling.baselines import PersistenceBaseline, SeasonalNaive24hBaseline
 from pm25_ops.modeling.conformal import SplitConformalInterval, compute_interval_coverage
 from pm25_ops.modeling.golden_events import GOLDEN_EVENTS, evaluate_golden_events
@@ -71,7 +77,7 @@ def _calibrate_and_check_golden_events(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Fit out-of-sample SplitConformalInterval (80%/90%) and evaluate Golden Events."""
     feat_df = build_features(raw_df, horizon_h=horizon_h, include_target=True)
-    feat_df = feat_df.dropna(subset=[TARGET_COL]).reset_index(drop=True)
+    feat_df = select_trainable_rows(feat_df)
     feature_cols = get_feature_columns(feat_df, include_cams=True)
 
     folds = list(expanding_window_splits(feat_df, n_splits=3, gap_hours=horizon_h))
