@@ -343,7 +343,254 @@ from CAMS and the latest measurement only.
         "th": "ส่วนนี้สำหรับผู้ดูแลระบบ: สถานะการตรวจจับ drift, เหตุการณ์แจ้งเตือน และโควตา API",
         "en": "For operators: drift detection status, alert episodes and API quota.",
     },
+    # ---- Explainability -----------------------------------------------------------------
+    "tab_why": {"th": "ทำไมถึงทำนายแบบนี้", "en": "Why this forecast?"},
+    "tab_source": {"th": "ค่าฝุ่นมาจากไหน", "en": "Where the numbers come from"},
+    "why_intro": {
+        "th": (
+            "กราฟนี้แยกค่าพยากรณ์ล่าสุดออกเป็นส่วน ๆ เริ่มจาก**ค่าตั้งต้น** (สีเทา: ค่าที่โมเดลคาดในสภาพทั่วไป"
+            "ของช่วงที่มันเรียนรู้) แล้วแต่ละกลุ่มปัจจัย**ดันค่าขึ้น** (สีส้ม) หรือ**กดค่าลง** (สีเขียว)"
+            " จนได้ค่าพยากรณ์ (สีน้ำเงิน) ผลรวมของทุกส่วนเท่ากับค่าพยากรณ์พอดี"
+        ),
+        "en": (
+            "This chart breaks the latest forecast into parts. It starts from a **baseline** (gray: what"
+            " the model expects under typical conditions of its training period); each group of inputs"
+            " then **pushes it up** (orange) or **down** (green) to the forecast (blue). The parts add up"
+            " to the forecast exactly."
+        ),
+    },
+    "why_headline": {
+        "th": "ค่าพยากรณ์ {value:.0f} µg/m³ สำหรับ {time} ({lead})",
+        "en": "Forecast of {value:.0f} µg/m³ for {time} ({lead})",
+    },
+    "why_baseline": {"th": "ค่าตั้งต้น", "en": "Baseline"},
+    "why_forecast": {"th": "ค่าพยากรณ์", "en": "Forecast"},
+    "why_clip": {"th": "ปรับไม่ให้ติดลบ", "en": "Floor at zero"},
+    "why_up": {"th": "ดันค่าขึ้น", "en": "raises the forecast by"},
+    "why_down": {"th": "กดค่าลง", "en": "lowers the forecast by"},
+    "why_sentence": {
+        "th": "**{group}** {direction} **{amount:+.1f}** µg/m³{detail}",
+        "en": "**{group}**: {direction} **{amount:+.1f}** µg/m³{detail}",
+    },
+    "why_detail": {"th": " — สำคัญที่สุดคือ {features}", "en": " — mostly {features}"},
+    "why_summary_line": {
+        "th": "ปัจจัยหลักของค่าพยากรณ์ +{h} ชม.: {items} (ดูรายละเอียดในแท็บ \"ทำไมถึงทำนายแบบนี้\")",
+        "en": "Main drivers of the +{h}h forecast: {items} (details in the \"Why this forecast?\" tab)",
+    },
+    "why_table_toggle": {"th": "ดูทุกปัจจัยแบบละเอียด", "en": "Show every input"},
+    "why_col_input": {"th": "ปัจจัย", "en": "Input"},
+    "why_col_value": {"th": "ค่าที่ใช้", "en": "Value used"},
+    "why_col_effect": {"th": "ผลต่อค่าพยากรณ์ (µg/m³)", "en": "Effect on forecast (µg/m³)"},
+    "why_col_group": {"th": "กลุ่ม", "en": "Group"},
+    "why_imputed": {"th": "ไม่มีข้อมูล ใช้ค่ากลางแทน", "en": "missing, typical value used"},
+    "why_caveat": {
+        "th": (
+            "ตัวเลขเหล่านี้บอกว่า**โมเดลใช้ข้อมูลอะไร**ในการทำนาย ไม่ได้พิสูจน์ว่าสิ่งนั้นเป็นต้นเหตุของฝุ่นโดยตรง"
+            " เช่น \"ฤดูกาล\" สะท้อนรูปแบบที่ฝุ่นมักสูงในหน้าแล้ง ไม่ใช่ตัวปล่อยฝุ่นเอง"
+        ),
+        "en": (
+            "These numbers show **what the model relied on**, not proof of what physically caused the"
+            " dust. For example, \"season\" reflects that PM2.5 is usually higher in the dry season; it"
+            " does not emit anything itself."
+        ),
+    },
+    "why_model_ridge": {
+        "th": "โมเดลเชิงเส้น (Ridge): แต่ละส่วน = น้ำหนักที่เรียนรู้ × (ค่าตอนนี้ − ค่าเฉลี่ยตอนเทรน) คำนวณได้ตรงตัว",
+        "en": "Linear model (ridge): each part = learned weight × (current value − training average), exact.",
+    },
+    "why_model_lightgbm": {
+        "th": "โมเดล LightGBM: แต่ละส่วนคือค่า SHAP ที่ LightGBM คำนวณเอง (TreeSHAP) ผลรวมตรงกับค่าพยากรณ์",
+        "en": "LightGBM model: each part is the SHAP value computed by LightGBM itself (TreeSHAP); they sum to the forecast.",
+    },
+    "why_model_column": {
+        "th": "โมเดลนี้ใช้ค่าจากแหล่งเดียวตรง ๆ จึงอธิบายได้ด้วยค่านั้นค่าเดียว",
+        "en": "This model passes one input straight through, so that input is the whole explanation.",
+    },
+    "why_model_fallback": {
+        "th": (
+            "ตอนนี้ใช้สูตรสำรอง: ถัวเฉลี่ยถ่วงน้ำหนักระหว่างค่าพยากรณ์ CAMS ค่าที่วัดได้ล่าสุด และค่าเฉลี่ย 24 ชม."
+            " แต่ละส่วนคือ น้ำหนัก × ค่านั้น"
+        ),
+        "en": (
+            "The fallback formula is serving: a fixed weighted mix of the CAMS forecast, the latest"
+            " measurement and the 24-hour average. Each part is weight × value."
+        ),
+    },
+    "why_none": {
+        "th": "ยังไม่มีคำอธิบายของค่าพยากรณ์ล่าสุด (ระบบจะสร้างในการทำนายรอบถัดไป)",
+        "en": "No explanation of the latest forecast yet (it is produced by the next hourly run).",
+    },
+    "src_measured_title": {"th": "ค่าที่วัดได้มาจากไหน", "en": "Where the measured value comes from"},
+    "src_measured_body": {
+        "th": (
+            "ค่า **{value:.0f} µg/m³** เวลา {time} คือ**ค่ามัธยฐาน**ของสถานีตรวจวัดภาคพื้นดินของ"
+            "กรมควบคุมมลพิษ (Air4Thai) ที่รายงานในชั่วโมงนั้น **{n} จาก {total} สถานี**"
+            " ค่ามัธยฐานคือค่าตรงกลางเมื่อเรียงจากน้อยไปมาก จึงไม่ถูกดึงด้วยสถานีที่สูงหรือต่ำผิดปกติสถานีเดียว"
+        ),
+        "en": (
+            "**{value:.0f} µg/m³** at {time} is the **median** of the Pollution Control Department's"
+            " ground monitors (Air4Thai) that reported in that hour: **{n} of {total} stations**. The"
+            " median is the middle value, so one unusually high or low station does not drag it."
+        ),
+    },
+    "src_station_chart": {"th": "ค่าที่แต่ละสถานีวัดได้", "en": "Reading at each station"},
+    "src_median": {"th": "ค่ามัธยฐาน", "en": "Median"},
+    "src_not_reporting": {"th": "ไม่รายงานในชั่วโมงนี้: {names}", "en": "Not reporting this hour: {names}"},
+    "src_no_stations": {
+        "th": "ยังไม่มีข้อมูลรายสถานี (ระบบจะเพิ่มในการทำนายรอบถัดไป)",
+        "en": "No per-station data yet (added by the next hourly run).",
+    },
+    "src_drivers_title": {"th": "อะไรกำลังทำให้ฝุ่นสูงหรือต่ำ", "en": "What is pushing PM2.5 up or down"},
+    "src_drivers_intro": {
+        "th": (
+            "สภาพแวดล้อม ณ เวลาที่ออกค่าพยากรณ์ล่าสุด ({time}) จากข้อมูลจุดความร้อน NASA FIRMS,"
+            " ทิศทางลม และแบบจำลอง CAMS แต่ละข้อบอกด้วยว่าโมเดลให้น้ำหนักกลุ่มนั้นเท่าไร"
+        ),
+        "en": (
+            "Conditions when the latest forecast was issued ({time}), from NASA FIRMS hotspots, wind"
+            " and the CAMS model. Each item also shows how much the model weighs that group."
+        ),
+    },
+    "src_effect": {"th": "ผลในโมเดล: {amount:+.1f} µg/m³", "en": "Effect in model: {amount:+.1f} µg/m³"},
+    "src_not_in_model": {
+        "th": "โมเดลปัจจุบันยังไม่ได้ใช้ข้อมูลนี้ (เทรนก่อนมีข้อมูลพอ) แสดงไว้เป็นบริบท",
+        "en": "Not used by the current model yet (trained before enough data existed); shown for context.",
+    },
+    "src_caveat": {
+        "th": (
+            "นี่เป็นตัวบ่งชี้ ไม่ใช่การวัดองค์ประกอบของฝุ่นโดยตรง การแยกแหล่งที่มาอย่างแม่นยำต้องใช้การวิเคราะห์"
+            "ทางเคมีของตัวอย่างฝุ่น"
+        ),
+        "en": (
+            "These are indicators, not a chemical measurement of what the dust is made of; exact"
+            " source apportionment needs laboratory analysis of dust samples."
+        ),
+    },
+    "ind_fires": {"th": "การเผาในรัศมี 200 กม. (24 ชม.)", "en": "Fires within 200 km (24 h)"},
+    "ind_fires_value": {"th": "{n:,.0f} จุด · ต้นลม {up:,.0f} จุด", "en": "{n:,.0f} hotspots · {up:,.0f} upwind"},
+    "ind_fires_high": {
+        "th": "มีการเผามากรอบเมือง โดยเฉพาะจุดที่อยู่ต้นลมอาจพัดควันเข้ามา",
+        "en": "Many fires around the city; upwind ones can carry smoke in.",
+    },
+    "ind_fires_low": {
+        "th": "มีการเผาอยู่บ้างแต่ไม่มาก ยังไม่น่าเป็นแหล่งฝุ่นหลัก",
+        "en": "Some fires, but not many; unlikely to be the main source.",
+    },
+    "ind_fires_none": {"th": "ไม่พบจุดเผาใกล้เมือง", "en": "No fires detected near the city."},
+    "ind_airmass": {"th": "มวลอากาศเมื่อ 24 ชม. ก่อนมาจาก", "en": "Air 24 h ago came from"},
+    "ind_airmass_value": {"th": "ทิศ{dir} ห่าง ~{km:,.0f} กม.", "en": "{dir}, ~{km:,.0f} km away"},
+    "ind_airmass_fires": {
+        "th": "ผ่านจุดความร้อน {n:,.0f} จุดตลอดเส้นทาง 48 ชม.",
+        "en": "Passed {n:,.0f} hotspots along its 48 h path.",
+    },
+    "ind_airmass_calm": {
+        "th": "ลมอ่อนมาก อากาศแทบไม่เคลื่อนที่ ฝุ่นในพื้นที่สะสมได้ง่าย",
+        "en": "Very light wind: the air barely moved, so local dust builds up.",
+    },
+    "ind_mixing": {"th": "การระบายอากาศ", "en": "Ventilation"},
+    "ind_mixing_value": {"th": "ชั้นผสมอากาศ {blh:,.0f} ม. · ลม {wind:.0f} กม./ชม.", "en": "Mixing height {blh:,.0f} m · wind {wind:.0f} km/h"},
+    "ind_mixing_poor": {
+        "th": "อากาศนิ่ง ชั้นอากาศต่ำ ฝุ่นถูกกักไว้ใกล้พื้น",
+        "en": "Stagnant air under a low lid: dust stays trapped near the ground.",
+    },
+    "ind_mixing_good": {"th": "อากาศถ่ายเทได้ดี ช่วยเจือจางฝุ่น", "en": "Air is mixing well, which dilutes dust."},
+    "ind_rain": {"th": "ฝน", "en": "Rain"},
+    "ind_rain_value": {"th": "{mm:.1f} มม./ชม.", "en": "{mm:.1f} mm/h"},
+    "ind_rain_wet": {"th": "ฝนช่วยชะล้างฝุ่นออกจากอากาศ", "en": "Rain washes dust out of the air."},
+    "ind_rain_dry": {"th": "ไม่มีฝนช่วยชะล้างฝุ่น", "en": "No rain to wash dust out."},
+    "ind_traffic": {"th": "การจราจรและการเผาไหม้ในเมือง", "en": "Traffic and urban combustion"},
+    "ind_traffic_value": {"th": "NO₂ {no2:.0f} · CO {co:,.0f} µg/m³", "en": "NO₂ {no2:.0f} · CO {co:,.0f} µg/m³"},
+    "ind_traffic_rush": {
+        "th": "ช่วงเวลาที่ทำนายตรงกับชั่วโมงเร่งด่วนของวันทำงาน ไอเสียรถมักเพิ่มขึ้น",
+        "en": "The forecast hour is a working-day rush hour, when traffic exhaust rises.",
+    },
+    "ind_traffic_calm": {
+        "th": "ช่วงเวลาที่ทำนายไม่ใช่ชั่วโมงเร่งด่วน (NO₂/CO จาก CAMS เป็นตัวบ่งชี้การเผาไหม้)",
+        "en": "The forecast hour is not a rush hour (CAMS NO₂/CO indicate combustion).",
+    },
+    "ind_regional": {"th": "ฝุ่นระดับภูมิภาค (ดาวเทียม/CAMS)", "en": "Regional haze (satellite-based CAMS)"},
+    "ind_regional_value": {"th": "AOD {aod:.2f} · ฝุ่นทราย {dust:.0f} µg/m³", "en": "AOD {aod:.2f} · desert dust {dust:.0f} µg/m³"},
+    "ind_regional_high": {
+        "th": "ชั้นหมอกควันหนาทั้งภูมิภาค ฝุ่นไม่ได้มาจากในเมืองอย่างเดียว",
+        "en": "A thick regional haze layer: not all of the dust is local.",
+    },
+    "ind_regional_low": {"th": "หมอกควันระดับภูมิภาคไม่หนา", "en": "Regional haze is light."},
 }
+
+# Driver groups of model inputs (keys match pm25_ops.modeling.explain.GROUP_KEYS).
+GROUP_LABELS: dict[str, dict[str, str]] = {
+    "recent_pm": {"th": "ฝุ่นที่วัดได้ช่วงที่ผ่านมา", "en": "Recent measurements"},
+    "cams": {"th": "แบบจำลอง CAMS", "en": "CAMS model forecast"},
+    "weather": {"th": "สภาพอากาศ (ลม ฝน ความชื้น ชั้นผสมอากาศ)", "en": "Weather (wind, rain, humidity, mixing)"},
+    "fires": {"th": "การเผาและทิศทางมวลอากาศ", "en": "Fires and air-mass origin"},
+    "composition": {"th": "หมอกควันและก๊าซจากการเผาไหม้ (CAMS)", "en": "Haze and combustion gases (CAMS)"},
+    "time": {"th": "ฤดูกาล ช่วงเวลา และการจราจร", "en": "Season, time of day and traffic"},
+    "other": {"th": "อื่น ๆ", "en": "Other"},
+}
+
+_FIXED_FEATURE_LABELS: dict[str, tuple[str, str, str]] = {
+    # name: (th, en, unit)
+    "pm2_5_current": ("ฝุ่นที่วัดได้ตอนออกพยากรณ์", "PM2.5 measured at issue time", "µg/m³"),
+    "cams_pm2_5_forecast": ("ค่าพยากรณ์ CAMS ณ เวลาเป้าหมาย", "CAMS forecast for the target hour", "µg/m³"),
+    "cams_anchor": ("ค่าพยากรณ์ CAMS (จุดเริ่มของโมเดล)", "CAMS forecast (model starting point)", "µg/m³"),
+    "cams_pm2_5_current": ("ค่า CAMS ตอนออกพยากรณ์", "CAMS value at issue time", "µg/m³"),
+    "station_cams_bias_current": ("ส่วนต่างสถานี − CAMS ตอนนี้", "Station minus CAMS now", "µg/m³"),
+    "station_cams_bias_roll_mean_24h": ("ส่วนต่างสถานี − CAMS เฉลี่ย 24 ชม.", "Station minus CAMS, 24 h average", "µg/m³"),
+    "temperature_2m": ("อุณหภูมิ", "Temperature", "°C"),
+    "relative_humidity_2m": ("ความชื้นสัมพัทธ์", "Relative humidity", "%"),
+    "precipitation": ("ปริมาณฝน", "Rain", "mm"),
+    "wind_speed_10m": ("ความเร็วลม", "Wind speed", "km/h"),
+    "wind_direction_10m": ("ทิศทางลม", "Wind direction", "°"),
+    "wind_u": ("ลมแนวตะวันออก-ตะวันตก", "East-west wind", "km/h"),
+    "wind_v": ("ลมแนวเหนือ-ใต้", "North-south wind", "km/h"),
+    "boundary_layer_height": ("ความสูงชั้นผสมอากาศ", "Mixing layer height", "m"),
+    "surface_pressure": ("ความกดอากาศ", "Surface pressure", "hPa"),
+    "is_th_holiday": ("วันหยุดราชการ", "Public holiday", ""),
+    "is_working_day_target": ("เป็นวันทำงาน", "Working day", ""),
+    "is_rush_hour_target": ("ชั่วโมงเร่งด่วน", "Rush hour", ""),
+    "cams_aod_current": ("ความหนาของหมอกควัน (AOD)", "Aerosol optical depth (haze)", ""),
+    "cams_dust_current": ("ฝุ่นทราย (CAMS)", "Desert dust (CAMS)", "µg/m³"),
+    "cams_no2_current": ("NO₂ (ไอเสีย/การเผาไหม้)", "NO₂ (exhaust/combustion)", "µg/m³"),
+    "cams_co_current": ("CO (การเผาไหม้)", "CO (combustion)", "µg/m³"),
+    "fire_frp_200km_24h": ("ความรุนแรงไฟในรัศมี 200 กม.", "Fire power within 200 km", "MW"),
+    "fire_upwind_count_200km_24h": ("จุดความร้อนต้นลม 200 กม.", "Upwind hotspots within 200 km", ""),
+    "fire_upwind_frp_200km_24h": ("ความรุนแรงไฟต้นลม 200 กม.", "Upwind fire power within 200 km", "MW"),
+    "traj_dx_km_24h": ("มวลอากาศ 24 ชม. ก่อน (ตะวันออก +)", "Air 24 h ago, km east", "km"),
+    "traj_dy_km_24h": ("มวลอากาศ 24 ชม. ก่อน (เหนือ +)", "Air 24 h ago, km north", "km"),
+    "traj_fire_count_48h": ("จุดความร้อนตามเส้นทางมวลอากาศ 48 ชม.", "Hotspots along the 48 h air path", ""),
+    "traj_fire_frp_48h": ("ความรุนแรงไฟตามเส้นทางมวลอากาศ", "Fire power along the air path", "MW"),
+    "clip_at_zero": ("ปรับไม่ให้ติดลบ", "Floor at zero", "µg/m³"),
+}
+_CYCLES: dict[str, tuple[str, str]] = {
+    "hour": ("ช่วงเวลาของวัน (เวลาเป้าหมาย)", "Time of day (target hour)"),
+    "dow": ("วันในสัปดาห์", "Day of week"),
+    "month": ("ฤดูกาล (เดือนของเวลาเป้าหมาย)", "Season (target month)"),
+}
+
+
+def feature_label(name: str, lang: str = "th") -> tuple[str, str]:
+    """Plain-language name and unit of a model input, e.g. ``pm2_5_lag_24h``."""
+    import re
+
+    i = 0 if lang == "th" else 1
+    if name in _FIXED_FEATURE_LABELS:
+        entry = _FIXED_FEATURE_LABELS[name]
+        return entry[i], entry[2]
+    if m := re.fullmatch(r"pm2_5_lag_(\d+)h", name):
+        h = int(m.group(1))
+        return (f"ฝุ่นที่วัดได้เมื่อ {h} ชม. ก่อน", f"PM2.5 {h} h earlier")[i], "µg/m³"
+    if m := re.fullmatch(r"pm2_5_roll_mean_(\d+)h", name):
+        h = int(m.group(1))
+        return (f"ฝุ่นเฉลี่ย {h} ชม. ล่าสุด", f"PM2.5 average, last {h} h")[i], "µg/m³"
+    if m := re.fullmatch(r"pm2_5_roll_std_(\d+)h", name):
+        h = int(m.group(1))
+        return (f"ความผันผวนของฝุ่น {h} ชม.", f"PM2.5 variability, last {h} h")[i], "µg/m³"
+    if m := re.fullmatch(r"fire_count_(\d+)km_24h", name):
+        km = int(m.group(1))
+        return (f"จุดความร้อนในรัศมี {km} กม. (24 ชม.)", f"Hotspots within {km} km (24 h)")[i], ""
+    if m := re.fullmatch(r"(hour|dow|month)_bkk(?:_sin|_cos)?", name):
+        return _CYCLES[m.group(1)][i], ""
+    return name, ""
 
 
 def tr(key: str, lang: str = "th", **fmt: Any) -> str:
@@ -369,4 +616,4 @@ def classify_pm25(value: float | None) -> dict[str, Any] | None:
     return PM25_LEVELS[-1]
 
 
-__all__ = ["LANGUAGES", "PM25_LEVELS", "TEXT", "classify_pm25", "tr"]
+__all__ = ["GROUP_LABELS", "LANGUAGES", "PM25_LEVELS", "TEXT", "classify_pm25", "feature_label", "tr"]

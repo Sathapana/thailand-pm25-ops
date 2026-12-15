@@ -39,6 +39,12 @@ from pm25_ops.ingestion.open_meteo import (
 )
 from pm25_ops.ingestion.schemas import AirQualitySchema, PredictionSchema, WeatherSchema
 from pm25_ops.ingestion.stations import fetch_city_station_history
+from pm25_ops.modeling.explain import (
+    explain_fallback,
+    explain_registry_model,
+    fallback_weights,
+    feature_group,
+)
 from pm25_ops.modeling.hub_registry import load_registry_model, pull_registry
 from pm25_ops.monitoring.alerts import AlertEngine
 from pm25_ops.storage.duckdb_store import DuckDBStore
@@ -300,21 +306,132 @@ def _fallback_blend(feat_df: pd.DataFrame, horizon_h: int) -> pd.Series:
     cams = feat_df["cams_pm2_5_forecast"].astype(float) if "cams_pm2_5_forecast" in feat_df.columns else pd.Series(np.nan, index=feat_df.index)
     roll_24 = feat_df["pm2_5_roll_mean_24h"].astype(float) if "pm2_5_roll_mean_24h" in feat_df.columns else current
 
-    if horizon_h <= 6:
-        # Short horizon: blend current observation, CAMS physics forecast, and diurnal anchor
-        blended = np.where(
-            cams.notna(),
-            0.55 * cams + 0.35 * current + 0.10 * roll_24,
-            0.80 * current + 0.20 * roll_24,
-        )
-    else:
-        # 24h horizon: lean more on CAMS physics forecast + 24h diurnal baseline
-        blended = np.where(
-            cams.notna(),
-            0.70 * cams + 0.15 * current + 0.15 * roll_24,
-            0.50 * current + 0.50 * roll_24,
-        )
+    # Short horizon leans on the current observation, +24 h on the CAMS physics forecast and
+    # the 24 h diurnal baseline. Weights are shared with the forecast explanation.
+    wc, wn, wr = fallback_weights(horizon_h, has_cams=True)
+    _, vn, vr = fallback_weights(horizon_h, has_cams=False)
+    blended = np.where(
+        cams.notna(),
+        wc * cams + wn * current + wr * roll_24,
+        vn * current + vr * roll_24,
+    )
     return pd.Series(np.clip(blended, 0.0, None), index=feat_df.index, dtype=float)
+
+
+EXPLANATION_LEDGER_COLUMNS: tuple[str, ...] = (
+    "city_id",
+    "forecast_issue_time_utc",
+    "target_time_utc",
+    "horizon_h",
+    "model_name",
+    "feature",
+    "group",
+    "feature_value",
+    "imputed",
+    "contribution",
+    "base_value",
+    "y_pred",
+    "in_model",
+)
+
+
+def explain_latest_issue(
+    feats: pd.DataFrame,
+    *,
+    city_id: str,
+    horizon_h: int,
+    model_dir: Path | None,
+    model_name: str,
+) -> pd.DataFrame:
+    """Per-feature contributions behind the newest forecast of one city and horizon.
+
+    Explains the model that produced ``model_name``: the registry champion, or the
+    CAMS/persistence blend (also when the champion could not score this row). Legacy pickled
+    artifacts are not explained. Never raises: an explanation must not stop scoring.
+
+    Candidate inputs the model does not use (e.g. fire features for a champion trained
+    before FIRMS data existed) are added with ``in_model=False`` and zero contribution, so
+    the dashboard can still show the conditions behind the measured value.
+    """
+    if feats.empty:
+        return pd.DataFrame(columns=list(EXPLANATION_LEDGER_COLUMNS))
+    latest = feats.loc[[pd.to_datetime(feats["forecast_issue_time_utc"], utc=True).idxmax()]]
+    empty = pd.DataFrame(columns=list(EXPLANATION_LEDGER_COLUMNS))
+    try:
+        name = "cams_persistence_fallback"
+        expl = None
+        if model_name != name:
+            registry_model = load_registry_model(model_dir, city_id, horizon_h)
+            if registry_model is None or registry_model.name != model_name:
+                return empty  # legacy pickled artifact: not explained
+            if np.isfinite(registry_model.predict(latest)).all():
+                expl, name = explain_registry_model(registry_model, latest), model_name
+            # else: the champion could not score this row, so the fallback produced it
+        if expl is None:
+            expl = explain_fallback(latest, horizon_h)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Could not explain %s +%dh forecast (%s).", city_id, horizon_h, exc)
+        return empty
+    expl = expl.drop(columns=["row"])
+    expl["in_model"] = True
+    unused = [c for c in get_feature_columns(latest, include_cams=True) if c not in set(expl["feature"])]
+    if unused:
+        context = pd.DataFrame(
+            {
+                "feature": unused,
+                "group": [feature_group(c) for c in unused],
+                "feature_value": latest[unused].iloc[0].to_numpy(dtype=float),
+                "imputed": False,
+                "contribution": 0.0,
+                "base_value": float(expl["base_value"].iloc[0]),
+                "y_pred": float(expl["y_pred"].iloc[0]),
+                "in_model": False,
+            }
+        )
+        expl = pd.concat([expl, context], ignore_index=True)
+    expl.insert(0, "city_id", city_id)
+    expl.insert(1, "forecast_issue_time_utc", pd.to_datetime(latest["forecast_issue_time_utc"].iloc[0], utc=True))
+    expl.insert(2, "target_time_utc", pd.to_datetime(latest["target_time_utc"].iloc[0], utc=True))
+    expl.insert(3, "horizon_h", int(horizon_h))
+    expl.insert(4, "model_name", name)
+    return expl[list(EXPLANATION_LEDGER_COLUMNS)]
+
+
+def latest_station_readings(
+    store: DuckDBStore,
+    station_cfg: StationTargetConfig,
+    *,
+    as_of_utc: pd.Timestamp,
+    hours: int = 72,
+) -> pd.DataFrame:
+    """Recent per-station PM2.5 for the configured target monitors, with station names.
+
+    One row per station and hour (Air4Thai preferred over the OpenAQ mirror), so the
+    dashboard can show which monitors the city median is built from.
+    """
+    cols = ["city_id", "station_id", "station_name", "source", "timestamp_utc", "pm2_5"]
+    raw = store.query_station_pm25()
+    if raw.empty:
+        return pd.DataFrame(columns=cols)
+    configured = {
+        (city, sid) for city, cfg in station_cfg.cities.items() for sid in cfg.air4thai
+    }
+    is_configured = pd.Series(
+        [(c, s) in configured for c, s in zip(raw["city_id"], raw["station_id"], strict=True)],
+        index=raw.index,
+        dtype=bool,
+    )
+    raw = raw[
+        (raw["timestamp_utc"] > as_of_utc - pd.Timedelta(hours=hours))
+        & (raw["timestamp_utc"] <= as_of_utc)
+        & is_configured
+    ].copy()
+    raw["_prio"] = (raw["source"] != "air4thai").astype(int)
+    raw = raw.sort_values(["city_id", "station_id", "timestamp_utc", "_prio"]).drop_duplicates(
+        ["city_id", "station_id", "timestamp_utc"], keep="first"
+    )
+    raw["station_name"] = raw["station_id"].map(station_cfg.station_names).fillna("")
+    return raw[cols].reset_index(drop=True)
 
 
 def _predict_with_artifact_or_fallback(
@@ -402,8 +519,13 @@ def _build_city_predictions(
     issue_lookback_hours: int = 48,
     hotspots: pd.DataFrame | None = None,
     city_latlon: tuple[float, float] | None = None,
+    explanations_out: list[pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
-    """Generate validated +6h / +24h predictions for recent issue times up to ``as_of_utc``."""
+    """Generate validated +6h / +24h predictions for recent issue times up to ``as_of_utc``.
+
+    With ``explanations_out``, the per-feature explanation of each horizon's newest forecast
+    is appended to it.
+    """
     joined = (
         aq_actuals.merge(
             wx_df[["timestamp_utc", *WEATHER_VARIABLES]],
@@ -442,6 +564,12 @@ def _build_city_predictions(
             horizon_h=int(horizon_h),
             model_dir=model_dir,
         )
+        if explanations_out is not None:
+            explanations_out.append(
+                explain_latest_issue(
+                    feats, city_id=city_id, horizon_h=int(horizon_h), model_dir=model_dir, model_name=model_name
+                )
+            )
 
         y_vals = y_pred.to_numpy(dtype=float)
         if intervals is not None:
@@ -587,6 +715,7 @@ def run_hourly_job(
     city_target_sources: dict[str, str] = {}
     weighted_calls_used = 0.0
     alert_input_frames: list[pd.DataFrame] = []
+    explanation_frames: list[pd.DataFrame] = []
 
     with DuckDBStore(db_path) as store:
         hotspots = pd.DataFrame()
@@ -691,6 +820,7 @@ def run_hourly_job(
                     horizons=horizon_list,
                     as_of_utc=resolved_as_of,
                     model_dir=resolved_model_dir,
+                    explanations_out=explanation_frames,
                 )
                 if not preds_df.empty:
                     # Write-once: an issue time already scored (e.g. restored from the
@@ -730,6 +860,19 @@ def run_hourly_job(
         all_predictions_df.to_parquet(out_ledger_dir / "predictions.parquet", index=False)
         reconciled_df.to_parquet(out_ledger_dir / "reconciled.parquet", index=False)
         alerts_df.to_parquet(out_ledger_dir / "alerts.parquet", index=False)
+        # Why the newest forecasts are what they are (per-feature contributions), and which
+        # monitors the measured city value comes from.
+        non_empty = [f for f in explanation_frames if not f.empty]
+        explanations_df = (
+            pd.concat(non_empty, ignore_index=True)
+            if non_empty
+            else pd.DataFrame(columns=list(EXPLANATION_LEDGER_COLUMNS))
+        )
+        explanations_df.to_parquet(out_ledger_dir / "explanations.parquet", index=False)
+        if station_cfg is not None:
+            latest_station_readings(store, station_cfg, as_of_utc=resolved_as_of).to_parquet(
+                out_ledger_dir / "station_readings.parquet", index=False
+            )
 
         # Export Hive-partitioned Parquet snapshots alongside flat ledgers
         partitioned_dir = out_ledger_dir / "partitioned"

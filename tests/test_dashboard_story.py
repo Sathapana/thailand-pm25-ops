@@ -218,3 +218,147 @@ def test_streamlit_cloud_requirements_cover_dashboard_imports_and_nothing_heavy(
     assert "pyarrow" in reqs  # pandas.read_parquet engine
     heavy = {"-e", "mlflow", "lightgbm", "scikit-learn", "fastapi", "duckdb", "pm25_ops"}
     assert not reqs & heavy, f"dashboard requirements pull in {reqs & heavy}"
+
+
+# ---- explainability -----------------------------------------------------------------------
+
+
+def _expl_rows(features: list[tuple[str, str, float, float, bool]], *, base: float = 20.0, city: str = "bangkok",
+               h: int = 6, issue: pd.Timestamp = T0) -> pd.DataFrame:
+    total = base + sum(c for *_, c, used in features if used)
+    return pd.DataFrame(
+        {
+            "city_id": city,
+            "forecast_issue_time_utc": issue,
+            "target_time_utc": issue + pd.Timedelta(hours=h),
+            "horizon_h": h,
+            "model_name": "ridge@2026-12-15",
+            "feature": [f for f, *_ in features],
+            "group": [g for _, g, *_ in features],
+            "feature_value": [v for _, _, v, *_ in features],
+            "imputed": False,
+            "contribution": [c for *_, c, _ in features],
+            "base_value": base,
+            "y_pred": total,
+            "in_model": [u for *_, u in features],
+        }
+    )
+
+
+EXPL = [
+    ("pm2_5_current", "recent_pm", 40.0, 6.0, True),
+    ("cams_pm2_5_forecast", "cams", 35.0, 2.0, True),
+    ("month_bkk_sin", "time", -0.5, 2.5, True),
+    ("month_bkk_cos", "time", 0.87, 1.0, True),
+    ("relative_humidity_2m", "weather", 85.0, -1.5, True),
+    ("precipitation", "weather", 0.0, -0.5, True),
+    ("cams_no2_current", "composition", 21.0, 0.3, True),
+    ("is_rush_hour_target", "time", 1.0, 0.2, True),
+    ("fire_count_200km_24h", "fires", 12.0, 0.0, False),
+    ("fire_upwind_count_200km_24h", "fires", 3.0, 0.0, False),
+    ("cams_co_current", "composition", 600.0, 0.0, False),
+]
+
+
+def test_latest_explanation_keeps_newest_issue_and_merges_calendar_cycles() -> None:
+    from app.dashboard import latest_explanation
+
+    old = _expl_rows(EXPL, issue=T0 - pd.Timedelta(hours=1))
+    new = _expl_rows(EXPL)
+    expl = latest_explanation(pd.concat([old, new]), "bangkok", 6)
+    assert (expl["forecast_issue_time_utc"] == T0).all()
+    month = expl[expl["feature"] == "month_bkk"]
+    assert len(month) == 1 and month["contribution"].iloc[0] == pytest.approx(3.5)
+    assert month["feature_value"].iloc[0] == 12.0  # target 18:00 UTC = 16 Dec 01:00 Bangkok
+    assert not expl["feature"].str.endswith(("_sin", "_cos")).any()
+
+
+def test_waterfall_steps_end_exactly_at_the_forecast() -> None:
+    from app.dashboard import explanation_groups, latest_explanation, waterfall_steps
+
+    expl = latest_explanation(_expl_rows(EXPL), "bangkok", 6)
+    groups = explanation_groups(expl)
+    assert groups["group"].iloc[0] == "recent_pm"  # largest absolute effect first
+    assert "fires" not in set(groups["group"])  # not used by the model -> no bar
+    steps = waterfall_steps(expl)
+    assert steps["key"].iloc[0] == "baseline" and steps["key"].iloc[-1] == "forecast"
+    assert steps["end"].iloc[-2] == pytest.approx(expl["y_pred"].iloc[0])
+    assert steps["end"].iloc[-1] == pytest.approx(20.0 + 6 + 2 + 3.5 - 2.0 + 0.3 + 0.2)
+
+
+def test_driver_sentences_and_summary_read_naturally() -> None:
+    from app.dashboard import driver_sentences, driver_summary, latest_explanation
+
+    expl = latest_explanation(_expl_rows(EXPL), "bangkok", 6)
+    th = driver_sentences(expl, "th")
+    assert th[0].startswith("**ฝุ่นที่วัดได้ช่วงที่ผ่านมา** ดันค่าขึ้น **+6.0**")
+    assert "ฝุ่นที่วัดได้ตอนออกพยากรณ์ = 40.0 µg/m³" in th[0]
+    en = driver_sentences(expl, "en", top=4)
+    assert any("**Weather (wind, rain, humidity, mixing)**: lowers the forecast by **-2.0**" in s for s in en)
+    assert any("Season (target month) = December" in s for s in en)
+    assert driver_summary(expl, "en") == ["Recent measurements (+6.0)", "Season, time of day and traffic (+3.7)"]
+
+
+def test_condition_indicators_use_only_their_own_inputs() -> None:
+    from app.dashboard import condition_indicators, latest_explanation
+
+    expl = latest_explanation(_expl_rows(EXPL), "bangkok", 6)
+    items = {i["title"]: i for i in condition_indicators(expl, "en")}
+    traffic = items["Traffic and urban combustion"]
+    assert traffic["effect"] == pytest.approx(0.5)  # NO2 + rush hour only, not the season
+    fires = items["Fires within 200 km (24 h)"]
+    assert fires["in_model"] is False and fires["effect"] is None
+    assert fires["note"] == tr("ind_fires_low", "en")
+    assert items["Rain"]["effect"] == pytest.approx(-0.5)
+
+
+def test_station_snapshot_median_and_missing_stations() -> None:
+    from app.dashboard import station_snapshot
+
+    rows = []
+    for sid, name, vals in (("50t", "Chula", [50.0, 54.0]), ("59t", "PRD", [20.0, 23.0]),
+                            ("02t", "Thon Buri", [30.0, 31.0]), ("12t", "", [10.0, np.nan])):
+        for k, v in enumerate(vals):
+            rows.append({"city_id": "bangkok", "station_id": sid, "station_name": name,
+                         "source": "air4thai", "timestamp_utc": T0 + pd.Timedelta(hours=k), "pm2_5": v})
+    snap = station_snapshot(pd.DataFrame(rows), "bangkok")
+    assert snap["timestamp_utc"] == T0 + pd.Timedelta(hours=1)
+    assert snap["median"] == 31.0 and snap["n_reporting"] == 3 and snap["n_total"] == 4
+    assert snap["missing"] == ["12t"]  # falls back to the id when the name is unknown
+    assert snap["stations"]["pm2_5"].tolist() == [54.0, 31.0, 23.0]
+    assert station_snapshot(pd.DataFrame(rows), "chiang_mai") is None
+
+
+def test_every_model_input_has_a_plain_language_label() -> None:
+    from app.content import feature_label
+
+    from pm25_ops.features.fire import FIRE_FEATURE_COLUMNS
+    from pm25_ops.features.pipeline import (
+        CAMS_COMPOSITION_SOURCES,
+        CORE_FEATURE_COLUMNS,
+        STATION_CAMS_FEATURE_COLUMNS,
+        TRAFFIC_PROXY_FEATURE_COLUMNS,
+    )
+
+    names = [*CORE_FEATURE_COLUMNS, *STATION_CAMS_FEATURE_COLUMNS, *CAMS_COMPOSITION_SOURCES,
+             *TRAFFIC_PROXY_FEATURE_COLUMNS, *FIRE_FEATURE_COLUMNS, "cams_pm2_5_forecast", "cams_anchor"]
+    for name in names:
+        for lang in ("th", "en"):
+            assert feature_label(name, lang)[0] != name, (name, lang)
+
+
+def test_demo_and_loaded_ledgers_carry_explanations(tmp_path: Path) -> None:
+    from app.dashboard import latest_explanation
+
+    demo = build_demo_ledgers(hours=48)
+    expl = latest_explanation(demo["explanations"], "bangkok", 24)
+    assert not expl.empty
+    assert expl["base_value"].iloc[0] + expl["contribution"].sum() == pytest.approx(expl["y_pred"].iloc[0])
+    assert not demo["station_readings"].empty
+
+    _ledger().to_parquet(tmp_path / "predictions.parquet", index=False)
+    _expl_rows(EXPL).to_parquet(tmp_path / "explanations.parquet", index=False)
+    (tmp_path / "station_readings.parquet").write_bytes(b"not parquet")  # a bad file only hides its section
+    data = load_ledger_data(tmp_path, hf_dataset_repo="")
+    assert data["is_demo"] is False
+    assert len(data["explanations"]) == len(EXPL) and data["station_readings"].empty

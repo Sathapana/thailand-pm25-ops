@@ -50,6 +50,8 @@ LEDGER_FILES: tuple[str, ...] = (
     "reconciled.parquet",
     "alerts.parquet",
     "station_target.parquet",
+    "station_readings.parquet",
+    "explanations.parquet",
     "quota_status.json",
 )
 
