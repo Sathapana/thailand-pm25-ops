@@ -13,6 +13,7 @@ import pandas as pd
 
 from pm25_ops.features.pipeline import interpolate_short_gaps
 from pm25_ops.ingestion.schemas import (
+    AEROSOL_VARIABLES,
     AIR_QUALITY_VARIABLES,
     WEATHER_VARIABLES,
     AirQualitySchema,
@@ -25,6 +26,7 @@ _ALLOWED_TABLES: dict[str, str] = {
     "weather_hourly": "timestamp_utc",
     "predictions_hourly": "forecast_issue_time_utc",
     "station_pm25_hourly": "timestamp_utc",
+    "fire_hotspots": "acq_time_utc",
 }
 
 TARGET_SOURCES: tuple[str, ...] = ("station", "cams")
@@ -184,6 +186,26 @@ class DuckDBStore:
             );
             """
         )
+        # CAMS aerosol columns were added after Level 3; migrate older stores in place.
+        for col in AEROSOL_VARIABLES:
+            self.conn.execute(
+                f"ALTER TABLE air_quality_hourly ADD COLUMN IF NOT EXISTS {col} DOUBLE"
+            )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fire_hotspots (
+                source VARCHAR NOT NULL,
+                latitude DOUBLE NOT NULL,
+                longitude DOUBLE NOT NULL,
+                acq_time_utc TIMESTAMPTZ NOT NULL,
+                frp DOUBLE,
+                confidence VARCHAR,
+                daynight VARCHAR,
+                ingested_at_utc TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (source, latitude, longitude, acq_time_utc)
+            );
+            """
+        )
 
     def upsert_station_pm25(self, df: pd.DataFrame) -> int:
         """Idempotently UPSERT long-format station PM2.5 rows.
@@ -228,6 +250,77 @@ class DuckDBStore:
         finally:
             self.conn.unregister("_st_stage")
         return len(stage)
+
+    def upsert_fire_hotspots(self, df: pd.DataFrame) -> int:
+        """Idempotently UPSERT satellite fire detections (NASA FIRMS).
+
+        Expects ``source``, ``latitude``, ``longitude``, ``acq_time_utc`` and
+        optionally ``frp``, ``confidence``, ``daynight``. The same detection seen in
+        the 7-day feed and the archive API collapses onto one row.
+        """
+        if df.empty:
+            return 0
+        required = ["source", "latitude", "longitude", "acq_time_utc"]
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise KeyError(f"Fire hotspot frame is missing columns: {missing}")
+        stage = df.copy()
+        for col in ("frp", "confidence", "daynight"):
+            if col not in stage.columns:
+                stage[col] = None
+        stage = stage[[*required, "frp", "confidence", "daynight"]]
+        stage["latitude"] = pd.to_numeric(stage["latitude"], errors="coerce").round(5)
+        stage["longitude"] = pd.to_numeric(stage["longitude"], errors="coerce").round(5)
+        stage["acq_time_utc"] = _ensure_utc_series(stage["acq_time_utc"])
+        stage["frp"] = pd.to_numeric(stage["frp"], errors="coerce").astype(float)
+        stage["confidence"] = stage["confidence"].astype("string")
+        stage["daynight"] = stage["daynight"].astype("string")
+        stage = stage.dropna(subset=["latitude", "longitude", "acq_time_utc"])
+        stage["ingested_at_utc"] = datetime.now(UTC)
+        stage = stage.drop_duplicates(subset=required, keep="last")
+
+        self.conn.register("_fire_stage", stage)
+        try:
+            self.conn.execute(
+                """
+                INSERT INTO fire_hotspots (
+                    source, latitude, longitude, acq_time_utc,
+                    frp, confidence, daynight, ingested_at_utc
+                )
+                SELECT source, latitude, longitude, acq_time_utc,
+                       frp, confidence, daynight, ingested_at_utc
+                FROM _fire_stage
+                ON CONFLICT (source, latitude, longitude, acq_time_utc) DO UPDATE SET
+                    frp = EXCLUDED.frp,
+                    confidence = EXCLUDED.confidence,
+                    daynight = EXCLUDED.daynight,
+                    ingested_at_utc = EXCLUDED.ingested_at_utc;
+                """
+            )
+        finally:
+            self.conn.unregister("_fire_stage")
+        return len(stage)
+
+    def query_fire_hotspots(
+        self,
+        *,
+        start_utc: datetime | str | None = None,
+        end_utc: datetime | str | None = None,
+    ) -> pd.DataFrame:
+        """Return fire detections with ``acq_time_utc`` in ``[start_utc, end_utc]``."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if start_utc is not None:
+            clauses.append("acq_time_utc >= ?")
+            params.append(pd.Timestamp(start_utc).tz_convert("UTC").to_pydatetime())
+        if end_utc is not None:
+            clauses.append("acq_time_utc <= ?")
+            params.append(pd.Timestamp(end_utc).tz_convert("UTC").to_pydatetime())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        df = self.conn.execute(
+            f"SELECT * FROM fire_hotspots {where} ORDER BY acq_time_utc", params
+        ).fetchdf()
+        return _normalize_utc_columns(df, ("acq_time_utc", "ingested_at_utc"))
 
     def query_station_pm25(self, city_id: str | None = None) -> pd.DataFrame:
         """Return raw station rows, optionally for one city."""
@@ -345,7 +438,12 @@ class DuckDBStore:
             payload = AirQualitySchema.validate(payload)
 
         now_utc = datetime.now(UTC)
-        ordered_cols = ["city_id", "source", "timestamp_utc", *AIR_QUALITY_VARIABLES]
+        for col in AEROSOL_VARIABLES:
+            if col not in payload.columns:
+                payload[col] = float("nan")
+        ordered_cols = [
+            "city_id", "source", "timestamp_utc", *AIR_QUALITY_VARIABLES, *AEROSOL_VARIABLES
+        ]
         stage = payload[ordered_cols].copy()
         stage["timestamp_utc"] = _ensure_utc_series(stage["timestamp_utc"])
         stage["ingested_at_utc"] = now_utc
@@ -359,12 +457,14 @@ class DuckDBStore:
                 INSERT INTO air_quality_hourly (
                     city_id, source, timestamp_utc,
                     pm2_5, pm10, carbon_monoxide, nitrogen_dioxide,
-                    ozone, us_aqi, european_aqi, ingested_at_utc
+                    ozone, us_aqi, european_aqi, aerosol_optical_depth, dust,
+                    ingested_at_utc
                 )
                 SELECT
                     city_id, source, timestamp_utc,
                     pm2_5, pm10, carbon_monoxide, nitrogen_dioxide,
-                    ozone, us_aqi, european_aqi, ingested_at_utc
+                    ozone, us_aqi, european_aqi, aerosol_optical_depth, dust,
+                    ingested_at_utc
                 FROM _aq_stage
                 ON CONFLICT (city_id, source, timestamp_utc) DO UPDATE SET
                     pm2_5 = EXCLUDED.pm2_5,
@@ -374,6 +474,10 @@ class DuckDBStore:
                     ozone = EXCLUDED.ozone,
                     us_aqi = EXCLUDED.us_aqi,
                     european_aqi = EXCLUDED.european_aqi,
+                    aerosol_optical_depth = COALESCE(
+                        EXCLUDED.aerosol_optical_depth, air_quality_hourly.aerosol_optical_depth
+                    ),
+                    dust = COALESCE(EXCLUDED.dust, air_quality_hourly.dust),
                     ingested_at_utc = EXCLUDED.ingested_at_utc;
                 """
             )
@@ -615,6 +719,8 @@ class DuckDBStore:
                 aq.ozone,
                 aq.us_aqi,
                 aq.european_aqi,
+                aq.aerosol_optical_depth,
+                aq.dust,
                 wx.temperature_2m,
                 wx.relative_humidity_2m,
                 wx.precipitation,

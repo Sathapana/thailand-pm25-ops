@@ -225,3 +225,40 @@ station PM2.5**, not the CAMS model value (`pm25_ops.ingestion.stations`).
   that OpenSSL rejects. Like the existing snapshot client, the history client
   retries once without verification (read-only public data, no credentials)
   and logs a warning.
+
+### 4. Emission-Source Features (FIRMS Fires, Back-Trajectory, AOD, Traffic Proxy)
+
+These features describe where the particles come from (`pm25_ops.ingestion.firms`,
+`pm25_ops.features.fire`). Everything at issue time `t` uses only data available by `t`.
+
+| Feature group | Columns | Source |
+|---|---|---|
+| Nearby fires | `fire_count_{50,100,200}km_24h`, `fire_frp_200km_24h` | NASA FIRMS VIIRS NOAA-20 + MODIS, detections acquired by `t − 3h` (NRT latency); low-confidence detections excluded |
+| Upwind fires | `fire_upwind_count_200km_24h`, `fire_upwind_frp_200km_24h` | Same fires weighted by `max(0, cos(bearing − wind_from(t)))` |
+| Transboundary transport | `traj_dx_km_24h`, `traj_dy_km_24h`, `traj_fire_count_48h`, `traj_fire_frp_48h` | 48h back-trajectory from the city's hourly 10 m wind; fires within 50 km of the path (catches smoke from Myanmar/Laos only when the air came that way) |
+| Aerosol load | `cams_aod_current`, `cams_dust_current` | Open-Meteo CAMS `aerosol_optical_depth`, `dust` (same Air Quality call, quota unchanged) |
+| Traffic / combustion | `cams_no2_current`, `cams_co_current`, `is_working_day_target`, `is_rush_hour_target` | CAMS NO2/CO plus a Bangkok-calendar rush-hour proxy (07–09, 16–19 local, working days) |
+
+```bash
+# Live: keyless rolling 7-day FIRMS feeds (the hourly job does this every run)
+python -m pm25_ops.ingestion.firms live
+# History for training: free MAP_KEY from https://firms.modaps.eosdis.nasa.gov/api/map_key/
+FIRMS_MAP_KEY=... python -m pm25_ops.ingestion.firms backfill --days 730
+python -m pm25_ops.ingestion.stations build-dataset --city chiang_mai
+```
+
+Caveats:
+- **Unknown, not zero.** Hours whose 48h fire window starts before stored hotspot coverage
+  get `NaN` fire features, never `0`. Without a FIRMS backfill, `build-dataset` skips fire
+  features and logs a warning.
+- **Crude trajectory.** It uses wind at the city point only: no spatial wind field, no
+  vertical motion. Treat it as a direction-of-arrival proxy, not HYSPLIT. Country
+  attribution of fires (Myanmar vs Laos vs Thailand) is not done; the FIRMS `country`
+  endpoint is not available.
+- **AOD is modelled.** It is CAMS AOD (assimilates MODIS/VIIRS AOD), not raw satellite
+  retrievals (MAIAC needs NASA Earthdata and per-granule processing).
+- **No real traffic data.** No free, keyless hourly Bangkok traffic feed was found; NO2/CO
+  and the calendar proxy stand in.
+- **No measured gain yet.** On 75 days of real Oct–Dec data the AOD/NO2/CO/traffic
+  features moved CV MAE by only ±0.1–0.17 µg/m³. Fire features need a FIRMS backfill and a
+  burning season (Feb–Apr, Golden Events #2/#4) to be evaluated.

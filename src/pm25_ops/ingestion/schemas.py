@@ -37,6 +37,14 @@ AIR_QUALITY_VARIABLES: tuple[str, ...] = (
     "european_aqi",
 )
 
+# CAMS aerosol fields requested in the same Air Quality call (9 vars <= 10 keeps the
+# call at weight 1.0). Optional and nullable so older stores and synthetic frames
+# without them still validate.
+AEROSOL_VARIABLES: tuple[str, ...] = (
+    "aerosol_optical_depth",
+    "dust",
+)
+
 WEATHER_VARIABLES: tuple[str, ...] = (
     "temperature_2m",
     "relative_humidity_2m",
@@ -152,6 +160,8 @@ AirQualitySchema = pa.DataFrameSchema(
         "ozone": _float_col(ge=0.0),
         "us_aqi": _float_col(ge=0.0),
         "european_aqi": _float_col(ge=0.0),
+        "aerosol_optical_depth": _float_col(ge=0.0, required=False, max_null_rate=1.0),
+        "dust": _float_col(ge=0.0, required=False, max_null_rate=1.0),
         "source": pa.Column(
             str,
             checks=[_non_empty_str_check()],
@@ -304,6 +314,7 @@ def coerce_air4thai_sentinel(
 
 __all__ = [
     "AIR_QUALITY_VARIABLES",
+    "AEROSOL_VARIABLES",
     "WEATHER_VARIABLES",
     "KEY_COLUMNS",
     "VALID_HORIZONS",

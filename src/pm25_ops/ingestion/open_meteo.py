@@ -33,6 +33,11 @@ AIR_QUALITY_VARIABLES: tuple[str, ...] = (
     "european_aqi",
 )
 
+AEROSOL_VARIABLES: tuple[str, ...] = (
+    "aerosol_optical_depth",
+    "dust",
+)
+
 WEATHER_VARIABLES: tuple[str, ...] = (
     "temperature_2m",
     "relative_humidity_2m",
@@ -267,7 +272,7 @@ class OpenMeteoClient:
         params: dict[str, Any] = {
             "latitude": lat,
             "longitude": lon,
-            "hourly": ",".join(AIR_QUALITY_VARIABLES),
+            "hourly": ",".join((*AIR_QUALITY_VARIABLES, *AEROSOL_VARIABLES)),
             "timezone": "UTC",
             "domains": domains,
         }
@@ -283,7 +288,7 @@ class OpenMeteoClient:
             payload,
             city_id=city_id,
             source="open_meteo_aq",
-            variables=AIR_QUALITY_VARIABLES,
+            variables=(*AIR_QUALITY_VARIABLES, *AEROSOL_VARIABLES),
         )
         if validate:
             from pm25_ops.ingestion.schemas import AirQualitySchema
