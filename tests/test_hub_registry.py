@@ -208,3 +208,14 @@ def test_cli_train_writes_registry(raw: pd.DataFrame, tmp_path: Path) -> None:
     assert rc == 0
     assert (tmp_path / "models" / "bangkok" / "h6" / "model.json").exists()
     assert (tmp_path / "models" / "registry.json").exists()
+
+
+def test_cli_train_skips_city_with_too_little_ground_truth(raw: pd.DataFrame, tmp_path: Path) -> None:
+    data_dir = tmp_path / "processed"
+    data_dir.mkdir()
+    raw.head(24 * 5).to_parquet(data_dir / "bangkok.parquet", index=False)
+    rc = hub_registry.main(["train", "--cities", "bangkok", "--horizons", "6", "--data-dir", str(data_dir), "--model-dir", str(tmp_path / "models")])
+    assert rc == 0
+    assert not (tmp_path / "models" / "bangkok").exists()  # the published model stays in place
+    with pytest.raises(FileNotFoundError):
+        hub_registry.push_registry(tmp_path / "models", "u/models")  # never publish an empty index

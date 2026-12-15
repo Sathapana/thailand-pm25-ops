@@ -421,6 +421,9 @@ def push_registry(
     from huggingface_hub import HfApi
 
     root = Path(model_root)
+    if not any(root.glob("*/h*/model.json")):
+        # Pushing an empty folder would publish an index that lists no models.
+        raise FileNotFoundError(f"No exported models under {root}; nothing to publish.")
     if not (root / "registry.json").exists():
         write_registry_index(root)
     api = HfApi(token=token or os.getenv("HF_TOKEN"))
@@ -473,10 +476,18 @@ def _cmd_train(args: argparse.Namespace) -> int:
                 f"{path} not found. Build it with `python -m pm25_ops.ingestion.stations build-dataset --city {city}`."
             )
         raw = pd.read_parquet(path)
+        n_target = int(raw["pm2_5"].notna().sum()) if "pm2_5" in raw.columns else 0
+        if n_target < args.min_target_hours:
+            # Keep whatever model is already published for this city rather than train on too little.
+            print(f"{city}: only {n_target} target hours (< {args.min_target_hours}); skipped")
+            continue
         for h in args.horizons:
             result = train_champion(raw, city_id=city, horizon_h=int(h), n_splits=args.n_splits)
             folder = export_champion(result, args.model_dir)
             print(f"{city} +{h}h -> {result.champion} ({folder})")
+    if not any(Path(args.model_dir).glob("*/h*/model.json")):
+        print("No model trained or present; registry index not written.")
+        return 0
     index = write_registry_index(args.model_dir)
     print(json.dumps(index["models"], indent=2))
     return 0
@@ -503,6 +514,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     train.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
     train.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
     train.add_argument("--n-splits", type=int, default=3)
+    train.add_argument(
+        "--min-target-hours",
+        type=int,
+        default=24 * 21,
+        help="Skip a city with fewer hours of ground truth (default: 504 = 3 weeks).",
+    )
     train.set_defaults(func=_cmd_train)
 
     push = sub.add_parser("push", help="Upload the registry folder to a Hugging Face model repo.")
@@ -521,6 +538,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from huggingface_hub.utils import disable_progress_bars
+
+    disable_progress_bars()  # one line per file per hourly run would flood the CI log
     args = parse_args(argv)
     return int(args.func(args))
 

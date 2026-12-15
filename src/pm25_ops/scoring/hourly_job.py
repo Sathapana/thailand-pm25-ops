@@ -693,7 +693,11 @@ def run_hourly_job(
                     model_dir=resolved_model_dir,
                 )
                 if not preds_df.empty:
-                    total_preds_upserted += store.upsert_predictions(preds_df, validate=True)
+                    # Write-once: an issue time already scored (e.g. restored from the
+                    # persisted history) keeps its original forecast.
+                    total_preds_upserted += store.upsert_predictions(
+                        preds_df, validate=True, keep_existing=True
+                    )
         finally:
             if client_cm is not None:
                 client_cm.close()

@@ -1,0 +1,82 @@
+name: Weekly Champion Retraining (Hugging Face)
+
+# Retrains every city/horizon on the history accumulated in the Hugging Face Dataset and
+# publishes the new champions to the model repo the hourly job serves from.
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"   # Mondays 03:00 UTC (10:00 Bangkok)
+  workflow_dispatch:
+
+concurrency:
+  group: pm25-retrain-champions
+  cancel-in-progress: false
+
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+      PM25_MODEL_REPO: ${{ vars.PM25_MODEL_REPO }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install pm25_ops package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Check configuration
+        run: |
+          if [ -z "$HF_DATASET_REPO" ] || [ -z "$PM25_MODEL_REPO" ]; then
+            echo "::error::Set repository variables HF_DATASET_REPO and PM25_MODEL_REPO."
+            exit 1
+          fi
+
+      - name: Restore history from Hugging Face Dataset
+        run: python -m pm25_ops.storage.hf_history pull --db-path data/pm25_ops.duckdb
+
+      - name: Build per-city training datasets
+        run: |
+          for city in bangkok chiang_mai; do
+            python -m pm25_ops.ingestion.stations build-dataset \
+              --city "$city" --db-path data/pm25_ops.duckdb --output-dir data/processed
+          done
+
+      - name: Start from the published champions
+        # A city skipped for too little data keeps its published model, and the rebuilt
+        # index still lists it.
+        run: |
+          python -m pm25_ops.modeling.hub_registry pull \
+            --repo-id "$PM25_MODEL_REPO" --model-dir artifacts/models
+
+      - name: Train champions (lowest CV MAE among all servable models)
+        run: |
+          python -m pm25_ops.modeling.hub_registry train \
+            --cities bangkok chiang_mai --horizons 6 24 \
+            --data-dir data/processed --model-dir artifacts/models
+
+      - name: Upload trained models for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: pm25-champions-${{ github.run_id }}
+          path: artifacts/models/
+          retention-days: 30
+
+      - name: Publish champions to Hugging Face model repo
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::warning::HF_TOKEN secret not set; trained models were not published."
+            exit 0
+          fi
+          python -m pm25_ops.modeling.hub_registry push \
+            --repo-id "$PM25_MODEL_REPO" --model-dir artifacts/models
