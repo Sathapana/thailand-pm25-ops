@@ -52,6 +52,7 @@ def build_demo_ledgers(hours: int = 168) -> dict[str, Any]:
 
     reconciled_rows: list[dict[str, Any]] = []
     prediction_rows: list[dict[str, Any]] = []
+    observation_rows: list[dict[str, Any]] = []
 
     city_profiles = {
         "bangkok": {"base": 31.0, "amp": 10.5, "episode_center": 115, "episode_peak": 26.0},
@@ -67,6 +68,50 @@ def build_demo_ledgers(hours: int = 168) -> dict[str, Any]:
             6.0,
             180.0,
         )
+
+        observation_rows.extend(
+            {
+                "city_id": city_id,
+                "timestamp_utc": ts,
+                "pm2_5": float(round(actual_series[i], 2)),
+                "n_stations": 6,
+                "target_source": "demo",
+            }
+            for i, ts in enumerate(target_times)
+        )
+        # Forecasts already issued for hours that have not happened yet: issue times in the
+        # last h hours, targets after now. Continues the same synthetic profile.
+        for horizon_h in (6, 24):
+            for lead in range(1, horizon_h + 1):
+                target_ts = now_utc + timedelta(hours=lead)
+                issue_ts = target_ts - timedelta(hours=horizon_h)
+                k = hours - 1 + lead
+                expected = (
+                    prof["base"]
+                    + prof["amp"] * np.sin(2.0 * np.pi * (k - 3.0) / 24.0)
+                    + prof["episode_peak"] * np.exp(-0.5 * ((k - prof["episode_center"]) / 10.0) ** 2)
+                )
+                y_hat = float(round(max(4.0, expected + rng.normal(0.0, 1.5)), 2))
+                band_80 = 4.2 if horizon_h == 6 else 6.4
+                band_90 = 6.0 if horizon_h == 6 else 9.2
+                prediction_rows.append(
+                    {
+                        "city_id": city_id,
+                        "forecast_issue_time_utc": issue_ts,
+                        "target_time_utc": target_ts,
+                        "horizon_h": horizon_h,
+                        "model_name": "lightgbm_cams_residual",
+                        "y_pred": y_hat,
+                        "cams_pm2_5_forecast": float(round(max(4.0, expected - 2.0), 2)),
+                        "y_pred_lower": round(max(0.0, y_hat - 6.0), 2),
+                        "y_pred_upper": round(y_hat + 6.0, 2),
+                        "pred_lower_80": round(max(0.0, y_hat - band_80), 2),
+                        "pred_upper_80": round(y_hat + band_80, 2),
+                        "pred_lower_90": round(max(0.0, y_hat - band_90), 2),
+                        "pred_upper_90": round(y_hat + band_90, 2),
+                        "created_at_utc": issue_ts,
+                    }
+                )
 
         for horizon_h in (6, 24):
             cams_noise_scale = 3.8 if horizon_h == 6 else 5.8
@@ -173,10 +218,13 @@ def build_demo_ledgers(hours: int = 168) -> dict[str, Any]:
         "updated_at_utc": now_utc.isoformat(),
     }
 
+    observations_df = _normalize_utc_columns(pd.DataFrame(observation_rows), ("timestamp_utc",))
+
     return {
         "reconciled": reconciled_df,
         "predictions": predictions_df,
         "alerts": alerts_df,
+        "observations": observations_df,
         "quota_status": quota_status,
         "is_demo": True,
         "source": "demo",
@@ -199,6 +247,7 @@ def _download_hf_ledgers(hf_dataset_repo: str, cache_dir: Path, timeout_sec: flo
         "reconciled.parquet",
         "predictions.parquet",
         "alerts.parquet",
+        "station_target.parquet",
         "quota_status.json",
     ):
         url = f"{base_url}/{filename}"
@@ -223,6 +272,7 @@ def load_ledger_data(
     reconciled_path = ledger_path / "reconciled.parquet"
     predictions_path = ledger_path / "predictions.parquet"
     alerts_path = ledger_path / "alerts.parquet"
+    observations_path = ledger_path / "station_target.parquet"
     quota_path = ledger_path / "quota_status.json"
 
     has_local = reconciled_path.exists() or predictions_path.exists()
@@ -243,6 +293,9 @@ def load_ledger_data(
             pd.read_parquet(predictions_path) if predictions_path.exists() else pd.DataFrame()
         )
         alerts_df = pd.read_parquet(alerts_path) if alerts_path.exists() else pd.DataFrame()
+        observations_df = (
+            pd.read_parquet(observations_path) if observations_path.exists() else pd.DataFrame()
+        )
     except Exception:
         return build_demo_ledgers()
 
@@ -258,6 +311,7 @@ def load_ledger_data(
         ("forecast_issue_time_utc", "target_time_utc", "created_at_utc"),
     )
     alerts_df = _normalize_utc_columns(alerts_df, ("start_utc", "end_utc"))
+    observations_df = _normalize_utc_columns(observations_df, ("timestamp_utc",))
 
     quota_status: dict[str, Any] = {}
     if quota_path.exists():
@@ -270,6 +324,7 @@ def load_ledger_data(
         "reconciled": reconciled_df,
         "predictions": predictions_df,
         "alerts": alerts_df,
+        "observations": observations_df,
         "quota_status": quota_status,
         "is_demo": False,
         "source": str(ledger_path),
@@ -485,159 +540,315 @@ def _load_hitl_incidents(ledger_dir: str | Path, report_dir: str | Path) -> pd.D
     return pd.DataFrame()
 
 
-def _render_prediction_chart(st: Any, plot_df: pd.DataFrame, city_label: str, horizon_h: int) -> None:
-    """Render Prediction vs. Actual vs. Raw CAMS chart with Thai PCD & Conformal bands."""
-    if plot_df.empty:
-        st.info("No reconciled observations available for the selected city and horizon.")
-        return
+BKK_TZ = "Asia/Bangkok"
+_TH_MONTHS = ("ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.")
 
-    chart_df = plot_df.sort_values("target_time_utc").copy()
-    try:
-        import plotly.graph_objects as go
-    except ImportError:
-        cols = [c for c in ("y_actual", "y_pred", "cams_pm2_5_forecast") if c in chart_df.columns]
-        st.line_chart(chart_df.set_index("target_time_utc")[cols])
-        st.caption(
-            f"Thai PCD thresholds: Orange = {THAI_PCD_ORANGE} ug/m3 | "
-            f"US EPA Red = {US_EPA_UNHEALTHY} ug/m3 | Thai PCD Red = {THAI_PCD_RED} ug/m3"
+COLOR_ACTUAL = "#1f2937"
+COLOR_FORECAST = "#257de0"
+COLOR_FORECAST_BAND = "rgba(37, 125, 224, 0.16)"
+COLOR_CAMS = "#8a8a8a"
+
+
+def _band_columns(df: pd.DataFrame) -> tuple[str, str] | None:
+    """Pick the interval columns to draw: conformal 80% if present, else the model's own band."""
+    for lo, hi in (("pred_lower_80", "pred_upper_80"), ("y_pred_lower", "y_pred_upper")):
+        if lo in df.columns and hi in df.columns and df[lo].notna().any() and df[hi].notna().any():
+            return lo, hi
+    return None
+
+
+def latest_forecast_curve(
+    predictions_df: pd.DataFrame,
+    city_id: str,
+    *,
+    as_of_utc: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Best available forecast for every future hour of one city.
+
+    Each issue produces only +6 h and +24 h points, so the curve for the next 24 hours is
+    stitched from recent issues: for every target hour after ``as_of_utc`` keep the
+    prediction from the most recent issue (which is also the shortest lead time).
+    ``as_of_utc`` defaults to the latest issue time in the ledger.
+    Returns ``target_time_utc, y_pred, lower, upper, horizon_h, forecast_issue_time_utc,
+    cams_pm2_5_forecast, model_name`` sorted by target time.
+    """
+    cols = ["target_time_utc", "y_pred", "lower", "upper", "horizon_h",
+            "forecast_issue_time_utc", "cams_pm2_5_forecast", "model_name"]
+    if predictions_df is None or predictions_df.empty or "city_id" not in predictions_df.columns:
+        return pd.DataFrame(columns=cols)
+    df = predictions_df[predictions_df["city_id"] == city_id].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    df["target_time_utc"] = pd.to_datetime(df["target_time_utc"], utc=True)
+    df["forecast_issue_time_utc"] = pd.to_datetime(df["forecast_issue_time_utc"], utc=True)
+    if as_of_utc is None:
+        as_of_utc = df["forecast_issue_time_utc"].max()
+    else:
+        as_of_utc = pd.Timestamp(as_of_utc).tz_convert("UTC") if pd.Timestamp(as_of_utc).tzinfo else pd.Timestamp(as_of_utc).tz_localize("UTC")
+    df = df[(df["target_time_utc"] > as_of_utc) & (df["forecast_issue_time_utc"] <= as_of_utc)]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    df = df.sort_values(["target_time_utc", "forecast_issue_time_utc", "horizon_h"])
+    df = df.groupby("target_time_utc", as_index=False).tail(1)
+    band = _band_columns(df)
+    df["lower"] = df[band[0]].astype(float) if band else np.nan
+    df["upper"] = df[band[1]].astype(float) if band else np.nan
+    for col in ("cams_pm2_5_forecast", "model_name"):
+        if col not in df.columns:
+            df[col] = np.nan
+    return df[cols].sort_values("target_time_utc").reset_index(drop=True)
+
+
+def recent_observations(
+    observations_df: pd.DataFrame | None,
+    reconciled_df: pd.DataFrame | None,
+    city_id: str,
+    *,
+    hours: int = 48,
+) -> pd.DataFrame:
+    """Hourly measured PM2.5 for one city over the trailing ``hours`` (``timestamp_utc, pm2_5``).
+
+    Prefers the station observation ledger; falls back to the actuals inside the
+    reconciled ledger when that file is missing (older deployments).
+    """
+    obs = pd.DataFrame(columns=["timestamp_utc", "pm2_5"])
+    if observations_df is not None and not observations_df.empty and "pm2_5" in observations_df.columns:
+        o = observations_df[observations_df["city_id"] == city_id]
+        obs = o[["timestamp_utc", "pm2_5"]].copy()
+    elif reconciled_df is not None and not reconciled_df.empty and "y_actual" in reconciled_df.columns:
+        r = reconciled_df[reconciled_df["city_id"] == city_id]
+        obs = (
+            r[["target_time_utc", "y_actual"]]
+            .rename(columns={"target_time_utc": "timestamp_utc", "y_actual": "pm2_5"})
+            .drop_duplicates("timestamp_utc")
         )
+    if obs.empty:
+        return obs
+    obs["timestamp_utc"] = pd.to_datetime(obs["timestamp_utc"], utc=True)
+    obs = obs.dropna(subset=["pm2_5"]).sort_values("timestamp_utc")
+    if obs.empty:
+        return obs
+    cutoff = obs["timestamp_utc"].max() - pd.Timedelta(hours=hours)
+    return obs[obs["timestamp_utc"] > cutoff].reset_index(drop=True)
+
+
+def category_hit_rate(
+    reconciled_df: pd.DataFrame,
+    *,
+    city_id: str,
+    horizon_h: int,
+    window_days: int = 7,
+) -> float | None:
+    """Share of reconciled hours whose forecast fell in the same Thai PCD level as the actual."""
+    from app.content import classify_pm25
+
+    if reconciled_df is None or reconciled_df.empty:
+        return None
+    df = reconciled_df[(reconciled_df["city_id"] == city_id) & (reconciled_df["horizon_h"] == horizon_h)]
+    df = df.dropna(subset=["y_actual", "y_pred"])
+    if df.empty:
+        return None
+    ts = pd.to_datetime(df["target_time_utc"], utc=True)
+    df = df[ts >= ts.max() - pd.Timedelta(days=window_days)]
+    hits = [
+        classify_pm25(a)["key"] == classify_pm25(p)["key"]
+        for a, p in zip(df["y_actual"], df["y_pred"], strict=True)
+    ]
+    return float(np.mean(hits)) if hits else None
+
+
+def serving_model_name(predictions_df: pd.DataFrame, city_id: str) -> str | None:
+    """Model name on the most recent prediction for ``city_id``."""
+    if predictions_df is None or predictions_df.empty or "model_name" not in predictions_df.columns:
+        return None
+    df = predictions_df[predictions_df["city_id"] == city_id]
+    if df.empty:
+        return None
+    latest = df.sort_values("forecast_issue_time_utc").iloc[-1]
+    return str(latest["model_name"])
+
+
+MODEL_LABELS: dict[str, dict[str, str]] = {
+    "ridge": {"th": "สมการถดถอย ridge", "en": "Ridge regression"},
+    "lgbm_direct": {"th": "LightGBM", "en": "LightGBM"},
+    "lgbm_cams_residual": {"th": "LightGBM ปรับแก้ CAMS", "en": "LightGBM correcting CAMS"},
+    "persistence": {"th": "ค่าล่าสุด (persistence)", "en": "Latest value (persistence)"},
+    "seasonal_naive_24h": {"th": "ค่าเวลาเดียวกันเมื่อวาน", "en": "Same hour yesterday"},
+    "raw_cams": {"th": "CAMS ไม่ปรับแก้", "en": "Raw CAMS"},
+}
+
+
+def describe_model_name(model_name: str, lang: str = "th") -> tuple[str, str]:
+    """``'ridge@2026-12-15+abc1234'`` -> (readable label, trained date)."""
+    base, _, rest = model_name.partition("@")
+    trained = rest.split("+", 1)[0] if rest else "-"
+    label = MODEL_LABELS.get(base, {}).get(lang, base)
+    return label, trained
+
+
+def format_local_time(ts: Any, lang: str = "th") -> str:
+    """Format a UTC timestamp in Bangkok time, e.g. ``15 ธ.ค. 22:00`` / ``15 Dec 22:00``."""
+    if ts is None or pd.isna(ts):
+        return "-"
+    local = pd.Timestamp(ts).tz_convert(BKK_TZ) if pd.Timestamp(ts).tzinfo else pd.Timestamp(ts).tz_localize("UTC").tz_convert(BKK_TZ)
+    if lang == "th":
+        return f"{local.day} {_TH_MONTHS[local.month - 1]} {local:%H:%M} น."
+    return f"{local.day} {local:%b %H:%M}"
+
+
+def _to_local_naive(series: pd.Series) -> pd.Series:
+    return pd.to_datetime(series, utc=True).dt.tz_convert(BKK_TZ).dt.tz_localize(None)
+
+
+def _add_level_bands(fig: Any, y_max: float, lang: str) -> None:
+    """Faint Thai PCD level bands behind the data, labelled at the right edge."""
+    from app.content import PM25_LEVELS
+
+    lower = 0.0
+    for level in PM25_LEVELS:
+        upper = min(level["max"], y_max)
+        if lower >= y_max:
+            break
+        fig.add_hrect(
+            y0=lower, y1=upper, fillcolor=level["color"], opacity=0.12, line_width=0, layer="below"
+        )
+        # Label in the right margin, outside the data, so it never sits on a line.
+        fig.add_annotation(
+            xref="paper", x=1.01, xanchor="left", y=(lower + upper) / 2, yanchor="middle",
+            text=level[lang], showarrow=False, font={"size": 11, "color": "#555555"},
+        )
+        lower = level["max"]
+
+
+def _render_timeline_chart(
+    st: Any,
+    observed: pd.DataFrame,
+    forecast: pd.DataFrame,
+    *,
+    lang: str,
+) -> None:
+    """Measured past 48 h joined to the stitched next-24 h forecast, with a 'now' marker."""
+    from app.content import tr
+
+    if observed.empty and forecast.empty:
+        st.info(tr("no_value", lang))
         return
+    import plotly.graph_objects as go
+
+    unit = " µg/m³"
+    values = [10.0]
+    for frame, col in ((observed, "pm2_5"), (forecast, "upper"), (forecast, "y_pred")):
+        if not frame.empty and frame[col].notna().any():
+            values.append(float(frame[col].max()))
+    y_max = max(values) * 1.15
 
     fig = go.Figure()
-    max_candidates = [THAI_PCD_RED + 10.0]
-    for col in ("y_actual", "y_pred", "pred_upper_90", "pred_upper_80"):
-        if col in chart_df.columns and chart_df[col].notna().any():
-            max_candidates.append(float(chart_df[col].max()))
-    y_max = max(max_candidates)
-
-    # Thai PCD threshold reference bands
-    fig.add_hrect(
-        y0=THAI_PCD_ORANGE,
-        y1=THAI_PCD_RED,
-        fillcolor="rgba(255, 165, 0, 0.10)",
-        line_width=0,
-        annotation_text="Thai PCD Orange (37.5)",
-        annotation_position="top left",
-    )
-    fig.add_hrect(
-        y0=THAI_PCD_RED,
-        y1=y_max * 1.1,
-        fillcolor="rgba(220, 38, 38, 0.10)",
-        line_width=0,
-        annotation_text="Thai PCD Red (75.1)",
-        annotation_position="top left",
-    )
-    fig.add_hline(
-        y=THAI_PCD_ORANGE,
-        line_dash="dash",
-        line_color="orange",
-        annotation_text="37.5 ug/m3",
-        annotation_position="bottom right",
-    )
-    fig.add_hline(
-        y=THAI_PCD_RED,
-        line_dash="dash",
-        line_color="crimson",
-        annotation_text="75.1 ug/m3",
-        annotation_position="bottom right",
-    )
-
-    # Shaded 90% and 80% Conformal Prediction Interval bands (outer 90% first, inner 80% second)
-    if (
-        "pred_lower_90" in chart_df.columns
-        and "pred_upper_90" in chart_df.columns
-        and chart_df["pred_lower_90"].notna().any()
-        and chart_df["pred_upper_90"].notna().any()
-    ):
-        fig.add_trace(
-            go.Scatter(
-                x=chart_df["target_time_utc"],
-                y=chart_df["pred_upper_90"],
-                mode="lines",
-                line={"width": 0},
-                showlegend=False,
-                hoverinfo="skip",
-            )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=chart_df["target_time_utc"],
-                y=chart_df["pred_lower_90"],
-                mode="lines",
-                line={"width": 0},
-                fill="tonexty",
-                fillcolor="rgba(37, 99, 235, 0.12)",
-                name="90% Conformal Band",
-            )
-        )
-
-    if (
-        "pred_lower_80" in chart_df.columns
-        and "pred_upper_80" in chart_df.columns
-        and chart_df["pred_lower_80"].notna().any()
-        and chart_df["pred_upper_80"].notna().any()
-    ):
-        fig.add_trace(
-            go.Scatter(
-                x=chart_df["target_time_utc"],
-                y=chart_df["pred_upper_80"],
-                mode="lines",
-                line={"width": 0},
-                showlegend=False,
-                hoverinfo="skip",
-            )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=chart_df["target_time_utc"],
-                y=chart_df["pred_lower_80"],
-                mode="lines",
-                line={"width": 0},
-                fill="tonexty",
-                fillcolor="rgba(37, 99, 235, 0.22)",
-                name="80% Conformal Band",
-            )
-        )
-
-    if "y_actual" in chart_df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=chart_df["target_time_utc"],
-                y=chart_df["y_actual"],
-                mode="lines",
-                name="Actual PM2.5 (PCD stations)",
-                line={"color": "#1f2937", "width": 2.4},
-            )
-        )
-    if "y_pred" in chart_df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=chart_df["target_time_utc"],
-                y=chart_df["y_pred"],
-                mode="lines",
-                name="Model Forecast",
-                line={"color": "#2563eb", "width": 2.2},
-            )
-        )
-    if "cams_pm2_5_forecast" in chart_df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=chart_df["target_time_utc"],
-                y=chart_df["cams_pm2_5_forecast"],
-                mode="lines",
-                name="Raw CAMS Global",
-                line={"color": "#9ca3af", "width": 1.6, "dash": "dot"},
-            )
-        )
-
+    _add_level_bands(fig, y_max, lang)
+    if not forecast.empty and forecast["lower"].notna().any():
+        x_fc = _to_local_naive(forecast["target_time_utc"])
+        fig.add_trace(go.Scatter(x=x_fc, y=forecast["upper"], mode="lines", line={"width": 0},
+                                 showlegend=False, hoverinfo="skip"))
+        fig.add_trace(go.Scatter(
+            x=x_fc, y=forecast["lower"], mode="lines", line={"width": 0}, fill="tonexty",
+            fillcolor=COLOR_FORECAST_BAND, name=tr("series_band", lang), legendrank=3,
+            hovertemplate="%{y:.0f}" + unit + "<extra>" + tr("series_band", lang) + " (" + ("ล่าง" if lang == "th" else "low") + ")</extra>",
+        ))
+    if not observed.empty:
+        fig.add_trace(go.Scatter(
+            x=_to_local_naive(observed["timestamp_utc"]), y=observed["pm2_5"], mode="lines",
+            name=tr("series_actual", lang), legendrank=1, line={"color": COLOR_ACTUAL, "width": 2},
+            hovertemplate="%{y:.1f}" + unit + "<extra>" + tr("series_actual", lang) + "</extra>",
+        ))
+    if not forecast.empty:
+        x_fc = _to_local_naive(forecast["target_time_utc"])
+        fc_x, fc_y = x_fc, forecast["y_pred"]
+        if not observed.empty:  # connect the forecast line to the last measurement
+            last = observed.iloc[-1]
+            fc_x = pd.concat([_to_local_naive(pd.Series([last["timestamp_utc"]])), x_fc], ignore_index=True)
+            fc_y = pd.concat([pd.Series([last["pm2_5"]]), forecast["y_pred"]], ignore_index=True)
+        fig.add_trace(go.Scatter(
+            x=fc_x, y=fc_y, mode="lines", name=tr("series_forecast", lang), legendrank=2,
+            line={"color": COLOR_FORECAST, "width": 2.5},
+            hovertemplate="%{y:.1f}" + unit + "<extra>" + tr("series_forecast", lang) + "</extra>",
+        ))
+        if forecast["cams_pm2_5_forecast"].notna().any():
+            fig.add_trace(go.Scatter(
+                x=x_fc, y=forecast["cams_pm2_5_forecast"], mode="lines", name=tr("series_cams", lang), legendrank=4,
+                line={"color": COLOR_CAMS, "width": 1.5, "dash": "dot"}, visible="legendonly",
+                hovertemplate="%{y:.1f}" + unit + "<extra>CAMS</extra>",
+            ))
+    now_ref = None
+    if not observed.empty:
+        now_ref = observed["timestamp_utc"].max()
+    elif not forecast.empty:
+        now_ref = forecast["forecast_issue_time_utc"].max()
+    if now_ref is not None:
+        now_x = _to_local_naive(pd.Series([now_ref])).iloc[0]
+        fig.add_vline(x=now_x, line_width=1, line_dash="dash", line_color="#666666")
+        fig.add_annotation(x=now_x, y=y_max, text=tr("now_marker", lang), showarrow=False,
+                           yanchor="bottom", font={"size": 12, "color": "#333333"})
     fig.update_layout(
-        title=f"{city_label} — +{horizon_h}h Prediction vs. Actual vs. Raw CAMS (UTC)",
-        xaxis_title="Target Timestamp (UTC)",
-        yaxis_title="PM2.5 (ug/m3)",
+        xaxis_title=tr("axis_time", lang),
+        yaxis_title=tr("axis_pm", lang),
+        yaxis={"range": [0, y_max], "gridcolor": "#ececec", "zeroline": False},
+        xaxis={"gridcolor": "#f3f3f3", "tickformat": "%H:%M<br>%d/%m"},
         hovermode="x unified",
-        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1},
-        margin={"l": 40, "r": 20, "t": 60, "b": 40},
-        height=440,
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.04, "xanchor": "left", "x": 0,
+                "traceorder": "normal"},
+        margin={"l": 50, "r": 160, "t": 50, "b": 40},
+        height=430,
+        plot_bgcolor="#ffffff",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def _render_accuracy_chart(st: Any, plot_df: pd.DataFrame, *, lang: str) -> None:
+    """Past forecasts against the measurements that arrived later."""
+    from app.content import tr
+
+    if plot_df.empty:
+        st.info(tr("acc_none", lang))
+        return
+    import plotly.graph_objects as go
+
+    df = plot_df.sort_values("target_time_utc")
+    x = _to_local_naive(df["target_time_utc"])
+    unit = " µg/m³"
+    values = [10.0] + [float(df[c].max()) for c in ("y_actual", "y_pred") if df[c].notna().any()]
+    band = _band_columns(df)
+    if band:
+        values.append(float(df[band[1]].max()))
+    y_max = max(values) * 1.15
+
+    fig = go.Figure()
+    _add_level_bands(fig, y_max, lang)
+    if band:
+        fig.add_trace(go.Scatter(x=x, y=df[band[1]], mode="lines", line={"width": 0},
+                                 showlegend=False, hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=x, y=df[band[0]], mode="lines", line={"width": 0}, fill="tonexty",
+                                 fillcolor=COLOR_FORECAST_BAND, name=tr("series_band", lang), legendrank=3, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=df["y_actual"], mode="lines", name=tr("series_actual", lang), legendrank=1,
+                             line={"color": COLOR_ACTUAL, "width": 2},
+                             hovertemplate="%{y:.1f}" + unit + "<extra>" + tr("series_actual", lang) + "</extra>"))
+    fig.add_trace(go.Scatter(x=x, y=df["y_pred"], mode="lines", name=tr("series_past_forecast", lang), legendrank=2,
+                             line={"color": COLOR_FORECAST, "width": 2},
+                             hovertemplate="%{y:.1f}" + unit + "<extra>" + tr("series_past_forecast", lang) + "</extra>"))
+    if "cams_pm2_5_forecast" in df.columns and df["cams_pm2_5_forecast"].notna().any():
+        fig.add_trace(go.Scatter(x=x, y=df["cams_pm2_5_forecast"], mode="lines", name=tr("series_cams", lang), legendrank=4,
+                                 line={"color": COLOR_CAMS, "width": 1.5, "dash": "dot"},
+                                 hovertemplate="%{y:.1f}" + unit + "<extra>CAMS</extra>"))
+    fig.update_layout(
+        title={"text": tr("acc_chart_title", lang), "font": {"size": 15}},
+        xaxis_title=tr("axis_time", lang),
+        yaxis_title=tr("axis_pm", lang),
+        yaxis={"range": [0, y_max], "gridcolor": "#ececec", "zeroline": False},
+        xaxis={"gridcolor": "#f3f3f3", "tickformat": "%H:%M<br>%d/%m"},
+        hovermode="x unified",
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0,
+                "traceorder": "normal"},
+        margin={"l": 50, "r": 160, "t": 70, "b": 40},
+        height=400,
+        plot_bgcolor="#ffffff",
     )
     st.plotly_chart(fig, use_container_width=True)
 
@@ -655,21 +866,57 @@ def _format_nested_metrics_df(mapping: dict[str, Any], key_col: str) -> pd.DataF
     return pd.DataFrame(rows)
 
 
+_CARD_CSS = """
+<style>
+.pm-card {border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px 16px; background: #ffffff; height: 100%;}
+.pm-label {font-size: 0.9rem; color: #555; margin-bottom: 2px;}
+.pm-value {font-size: 2.3rem; font-weight: 650; color: #191919; line-height: 1.15;}
+.pm-unit {font-size: 0.95rem; font-weight: 400; color: #666;}
+.pm-badge {display: inline-block; border-radius: 999px; padding: 2px 10px; font-size: 0.85rem; font-weight: 600; margin: 6px 0 4px 0;}
+.pm-sub {font-size: 0.82rem; color: #666;}
+.pm-advice {border-left: 6px solid; border-radius: 6px; padding: 10px 14px; background: #fafafa; margin-top: 8px;}
+</style>
+"""
+
+
+def _value_card(label: str, value: float | None, sub: str, lang: str) -> str:
+    import html as _html
+
+    from app.content import classify_pm25, tr
+
+    level = classify_pm25(value)
+    if level is None:
+        return (
+            f'<div class="pm-card"><div class="pm-label">{_html.escape(label)}</div>'
+            f'<div class="pm-value">–</div><div class="pm-sub">{_html.escape(tr("no_value", lang))}</div></div>'
+        )
+    return (
+        f'<div class="pm-card"><div class="pm-label">{_html.escape(label)}</div>'
+        f'<div class="pm-value">{float(value):.0f} <span class="pm-unit">µg/m³</span></div>'
+        f'<span class="pm-badge" style="background:{level["color"]};color:{level["ink"]}">{_html.escape(level[lang])}</span>'
+        f'<div class="pm-sub">{_html.escape(sub)}</div></div>'
+    )
+
+
+def _forecast_at_lead(curve: pd.DataFrame, as_of: pd.Timestamp, lead_h: int) -> pd.Series | None:
+    if curve.empty:
+        return None
+    target = as_of + pd.Timedelta(hours=lead_h)
+    exact = curve[curve["target_time_utc"] == target]
+    if not exact.empty:
+        return exact.iloc[0]
+    later = curve[curve["target_time_utc"] <= target]
+    return later.iloc[-1] if not later.empty else None
+
+
 def main() -> None:
-    """Render the Streamlit Live Prediction-vs-Actual Observability Dashboard."""
+    """Render the public PM2.5 forecast dashboard."""
     import streamlit as st
 
-    st.set_page_config(
-        page_title="Thailand PM2.5 Live Observability",
-        page_icon="🌫️",
-        layout="wide",
-    )
+    from app.content import LANGUAGES, classify_pm25, tr
 
-    st.title("Thailand Hourly PM2.5 Forecast & Live Observability")
-    st.caption(
-        "Apache-2.0 public observability stack (Streamlit + DuckDB/Parquet ledgers + Evidently) — "
-        "Zero-CC Hugging Face Spaces Docker SDK ready."
-    )
+    st.set_page_config(page_title="Thailand PM2.5 Forecast", page_icon="🌫️", layout="wide")
+    st.markdown(_CARD_CSS, unsafe_allow_html=True)
 
     ledger_dir = os.getenv("PM25_LEDGER_DIR", str(DEFAULT_LEDGER_DIR))
     report_dir = os.getenv("PM25_REPORT_DIR", str(DEFAULT_REPORT_DIR))
@@ -681,207 +928,224 @@ def main() -> None:
             hf_repo = None
     data = load_ledger_data(ledger_dir, hf_dataset_repo=hf_repo)
     drift_data = load_drift_artifacts(report_dir)
+    reconciled_df: pd.DataFrame = data["reconciled"]
+    predictions_df: pd.DataFrame = data["predictions"]
+    observations_df: pd.DataFrame = data.get("observations", pd.DataFrame())
+    alerts_df: pd.DataFrame = data["alerts"]
+
+    cities = sorted(
+        set(predictions_df["city_id"].dropna().unique().tolist())
+        if not predictions_df.empty and "city_id" in predictions_df.columns
+        else []
+    ) or ["bangkok", "chiang_mai"]
+
+    top_left, top_city, top_lang = st.columns([5, 2, 1.4])
+    with top_lang:
+        lang = st.radio("ภาษา / Language", options=list(LANGUAGES), format_func=LANGUAGES.get,
+                        horizontal=True, label_visibility="collapsed")
+    with top_city:
+        city = st.selectbox(tr("city", lang), options=cities,
+                            format_func=lambda c: CITY_DISPLAY_NAMES.get(c, c.replace("_", " ").title()))
+    with top_left:
+        st.title(tr("page_title", lang))
+    st.markdown(tr("tagline", lang))
 
     if data["is_demo"]:
-        st.warning(
-            "**Demo Mode**: No live Parquet ledgers were found in `data/ledgers/` on cold boot. "
-            "Displaying deterministic 7-day Bangkok & Chiang Mai demo data. Run "
-            "`python -m pm25_ops.scoring.hourly_job --cities bangkok chiang_mai` or configure "
-            "`HF_DATASET_REPO` to hydrate live ledgers."
+        st.warning(tr("demo_warning", lang))
+
+    intro_why, intro_read = st.columns(2)
+    with intro_why.expander(tr("why_title", lang)):
+        st.markdown(tr("why_body", lang))
+    with intro_read.expander(tr("how_read_title", lang)):
+        st.markdown(tr("how_read_body", lang))
+
+    # ---- Headline: now, +6 h, +24 h ---------------------------------------------------
+    observed = recent_observations(observations_df, reconciled_df, city, hours=48)
+    curve = latest_forecast_curve(predictions_df, city)
+    if not observed.empty:
+        now_ts = observed["timestamp_utc"].iloc[-1]
+        now_val = float(observed["pm2_5"].iloc[-1])
+    else:
+        now_ts, now_val = None, None
+    as_of = curve["forecast_issue_time_utc"].max() if not curve.empty else now_ts
+
+    cards = st.columns(3)
+    cards[0].markdown(
+        _value_card(tr("now_label", lang), now_val, format_local_time(now_ts, lang), lang),
+        unsafe_allow_html=True,
+    )
+    for col, lead, key in ((cards[1], 6, "fc6_label"), (cards[2], 24, "fc24_label")):
+        row = _forecast_at_lead(curve, as_of, lead) if as_of is not None else None
+        if row is None:
+            col.markdown(_value_card(tr(key, lang), None, "", lang), unsafe_allow_html=True)
+            continue
+        sub = format_local_time(row["target_time_utc"], lang)
+        if pd.notna(row["lower"]) and pd.notna(row["upper"]):
+            sub += f" · {tr('range', lang)} {row['lower']:.0f}–{row['upper']:.0f}"
+        col.markdown(_value_card(tr(key, lang), float(row["y_pred"]), sub, lang), unsafe_allow_html=True)
+
+    if not curve.empty:
+        peak = curve.loc[curve["y_pred"].idxmax()]
+        level = classify_pm25(peak["y_pred"])
+        basis = tr(
+            "advice_basis",
+            lang,
+            value=f"{float(peak['y_pred']):.0f}",
+            time=format_local_time(peak["target_time_utc"], lang),
+        )
+        st.markdown(
+            f'<div class="pm-advice" style="border-color:{level["color"]}"><b>{tr("advice_title", lang)}:</b> '
+            f'{level["advice_" + lang]}<br><span class="pm-sub">'
+            f"{basis}"
+            "</span></div>",
+            unsafe_allow_html=True,
         )
 
+    st.subheader(tr("chart_title", lang))
+    _render_timeline_chart(st, observed, curve, lang=lang)
+    st.caption(tr("chart_caption", lang) + " " + tr("level_note", lang))
+    model_name = serving_model_name(predictions_df, city)
+    if model_name and "fallback" in model_name:
+        st.caption(tr("serving_fallback", lang))
+    elif model_name:
+        label, trained = describe_model_name(model_name, lang)
+        st.caption(tr("serving_model", lang, name=label, date=trained))
+    if not curve.empty:
+        with st.expander(tr("table_toggle", lang)):
+            table = curve.assign(
+                time=[format_local_time(t, lang) for t in curve["target_time_utc"]],
+                level=[classify_pm25(v)[lang] for v in curve["y_pred"]],
+            )[["time", "y_pred", "lower", "upper", "level", "horizon_h"]].round(1)
+            st.dataframe(table, use_container_width=True, hide_index=True)
+
+    # ---- Detail tabs -------------------------------------------------------------------
+    tab_acc, tab_how, tab_ops = st.tabs([tr("tab_accuracy", lang), tr("tab_how", lang), tr("tab_ops", lang)])
+
+    with tab_acc:
+        st.markdown(tr("acc_intro", lang))
+        horizon = st.radio(tr("horizon", lang), options=[6, 24], horizontal=True,
+                           format_func=lambda h: f"+{h} " + ("ชม." if lang == "th" else "h"))
+        kpis = compute_dashboard_kpis(reconciled_df, city_id=city, horizon_h=horizon, window_days=7)
+        hit = category_hit_rate(reconciled_df, city_id=city, horizon_h=horizon)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(tr("acc_error", lang), f"±{kpis['mae']:.1f} µg/m³" if kpis["mae"] is not None else "–",
+                  help=tr("acc_error_help", lang))
+        m2.metric(tr("acc_cams", lang), f"±{kpis['cams_mae']:.1f} µg/m³" if kpis["cams_mae"] is not None else "–",
+                  help=tr("acc_cams_help", lang))
+        m3.metric(tr("acc_level", lang), f"{hit * 100:.0f}%" if hit is not None else "–",
+                  help=tr("acc_level_help", lang))
+        m4.metric(tr("acc_hours", lang), f"{kpis['n_samples']}")
+        ss = kpis["ss_cams"]
+        if ss is not None:
+            if ss >= 0:
+                st.success(tr("acc_better", lang, pct=ss * 100))
+            else:
+                st.warning(tr("acc_worse", lang, pct=-ss * 100))
+        past = reconciled_df
+        if not past.empty:
+            past = past[(past["city_id"] == city) & (past["horizon_h"] == horizon)]
+            ts = pd.to_datetime(past["target_time_utc"], utc=True)
+            past = past[ts >= ts.max() - pd.Timedelta(days=7)] if not past.empty else past
+        _render_accuracy_chart(st, past, lang=lang)
+        if model_name and "fallback" in model_name:
+            st.info(tr("serving_fallback", lang))
+
+    with tab_how:
+        st.markdown(tr("how_body", lang))
+
+    with tab_ops:
+        st.caption(tr("ops_intro", lang))
+        _render_ops_tab(st, data, drift_data, alerts_df, city, ledger_dir, report_dir)
+
+    updated = None
+    if not predictions_df.empty and "created_at_utc" in predictions_df.columns:
+        updated = pd.to_datetime(predictions_df["created_at_utc"], utc=True).max()
+    st.caption(
+        f"{tr('updated', lang)}: {format_local_time(updated, lang)} · "
+        "Data: Air4Thai (PCD), Open-Meteo / CAMS (CC BY 4.0), NASA FIRMS."
+    )
+
+
+def _render_ops_tab(
+    st: Any,
+    data: dict[str, Any],
+    drift_data: dict[str, Any],
+    alerts_df: pd.DataFrame,
+    city: str,
+    ledger_dir: str,
+    report_dir: str,
+) -> None:
+    """Technical view: rolling KPIs, dual-gate drift, alert episodes, HITL log, quota."""
     reconciled_df: pd.DataFrame = data["reconciled"]
-    alerts_df: pd.DataFrame = data["alerts"]
     quota_pct = extract_quota_pct(data.get("quota_status"))
 
-    available_cities = sorted(
-        set(reconciled_df["city_id"].dropna().unique().tolist())
-        if not reconciled_df.empty and "city_id" in reconciled_df.columns
-        else ["bangkok", "chiang_mai"]
-    )
-    if not available_cities:
-        available_cities = ["bangkok", "chiang_mai"]
-
-    with st.sidebar:
-        st.header("Observability Controls")
-        selected_city = st.selectbox(
-            "City",
-            options=available_cities,
-            format_func=lambda cid: CITY_DISPLAY_NAMES.get(cid, cid.replace("_", " ").title()),
-        )
-        selected_horizon = st.radio(
-            "Forecast Horizon",
-            options=[6, 24],
-            format_func=lambda h: f"+{h}h",
-            horizontal=True,
-        )
-        st.divider()
-        st.markdown(
-            "**Alert Hysteresis Policy**\n"
-            "- Thai PCD Orange: `37.5 ug/m3`\n"
-            "- Thai PCD Red: `75.1 ug/m3`\n"
-            "- Min Persistence: `2h`\n"
-            "- Episode Cooldown: `6h`\n\n"
-            "**Dual-Gate Retrain Policy**\n"
-            "- Covariate PSI alone: *Informational only*\n"
-            "- Retrain: `7d MAE > 1.25x` OR `SS_CAMS < 0` for `72h`"
-        )
-
-    city_label = CITY_DISPLAY_NAMES.get(selected_city, selected_city.title())
-    tab_live, tab_drift, tab_alerts = st.tabs(
-        ["Live Forecast vs Actual", "Drift & Dual-Gate", "Alerts & HITL Log"]
+    st.markdown("**Rolling 7-day KPIs** (MAE, RMSE, peak-hour MAE > 37.5 µg/m³, skill vs CAMS)")
+    rows = []
+    for h in (6, 24):
+        k = compute_dashboard_kpis(reconciled_df, city_id=city, horizon_h=h, window_days=7)
+        rows.append({"horizon": f"+{h}h", **k})
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.metric(
+        "Open-Meteo daily quota",
+        f"{quota_pct:.2f}%",
+        delta="Safe (<20% gate)" if quota_pct < 20.0 else "Above 20% gate",
+        delta_color="normal" if quota_pct < 20.0 else "inverse",
     )
 
-    with tab_live:
-        kpis = compute_dashboard_kpis(
-            reconciled_df,
-            city_id=selected_city,
-            horizon_h=selected_horizon,
-            window_days=7,
+    st.subheader("Dual-gate drift monitor")
+    st.caption(
+        "Retrain only when accuracy degrades (7-day MAE > 1.25x baseline, or skill vs CAMS < 0"
+        " for 72 h). Covariate drift (PSI) alone is informational."
+    )
+    badge_label, badge_severity = get_dual_gate_badge(drift_data)
+    {"error": st.error, "warning": st.warning}.get(badge_severity, st.success)(f"**Status:** {badge_label}")
+    if not drift_data["available"]:
+        st.info(
+            "No drift artifacts found. Run `python -m pm25_ops.monitoring.drift --ledger-dir"
+            " data/ledgers --output-dir data/reports`."
         )
-
-        col1, col2, col3, col4, col5 = st.columns(5)
-        col1.metric(
-            "7d Rolling MAE",
-            f"{kpis['mae']:.2f} ug/m3" if kpis["mae"] is not None else "N/A",
-            help=f"Computed over {kpis['n_samples']} reconciled hourly forecasts.",
-        )
-        col2.metric(
-            "7d Rolling RMSE",
-            f"{kpis['rmse']:.2f} ug/m3" if kpis["rmse"] is not None else "N/A",
-        )
-        col3.metric(
-            "Peak MAE (>37.5)",
-            f"{kpis['peak_mae_37_5']:.2f} ug/m3" if kpis["peak_mae_37_5"] is not None else "N/A",
-            help=f"Thai PCD Orange/Red hours ({kpis['peak_samples']} samples > 37.5 ug/m3).",
-        )
-        ss_val = kpis["ss_cams"]
-        col4.metric(
-            "SS_CAMS Skill",
-            f"{ss_val:+.3f}" if ss_val is not None else "N/A",
-            delta="Beats CAMS" if (ss_val is not None and ss_val > 0) else "Below CAMS",
-            delta_color="normal" if (ss_val is not None and ss_val > 0) else "inverse",
-        )
-        col5.metric(
-            "Open-Meteo Daily Quota",
-            f"{quota_pct:.2f}%",
-            delta="Safe (<20% gate)" if quota_pct < 20.0 else "Above 20% gate",
-            delta_color="normal" if quota_pct < 20.0 else "inverse",
-        )
-
-        st.subheader("Live Prediction vs. Actual vs. Raw CAMS")
-        filtered = reconciled_df.copy()
-        if not filtered.empty and "city_id" in filtered.columns:
-            filtered = filtered[filtered["city_id"] == selected_city]
-        if not filtered.empty and "horizon_h" in filtered.columns:
-            filtered = filtered[filtered["horizon_h"] == selected_horizon]
-
-        _render_prediction_chart(st, filtered, city_label, selected_horizon)
-
-    with tab_drift:
-        st.subheader("Dual-Gate Drift & Regime Observability")
-        badge_label, badge_severity = get_dual_gate_badge(drift_data)
-        if badge_severity == "error":
-            st.error(f"**Dual-Gate Status:** {badge_label}")
-        elif badge_severity == "warning":
-            st.warning(f"**Dual-Gate Status:** {badge_label}")
-        else:
-            st.success(f"**Dual-Gate Status:** {badge_label}")
-
-        if not drift_data["available"]:
-            st.info(
-                "No drift artifacts found in `data/reports/`. Run "
-                "`python -m pm25_ops.monitoring.drift --ledger-dir data/ledgers "
-                "--output-dir data/reports --synthetic-smoke` to generate "
-                "`drift_status.json` and `evidently_report.html`."
-            )
-        else:
-            dcol1, dcol2, dcol3 = st.columns(3)
-            rolling_mae = drift_data.get("rolling_7d_mae")
-            mae_ratio = drift_data.get("mae_ratio")
-            neg_ss_hours = drift_data.get("consecutive_negative_ss_cams_hours", 0)
-
-            dcol1.metric(
-                "Rolling 7d Live MAE",
-                f"{float(rolling_mae):.2f} ug/m3" if rolling_mae is not None else "N/A",
-            )
-            dcol2.metric(
-                "MAE Ratio vs Baseline",
-                f"{float(mae_ratio):.2f}x" if mae_ratio is not None else "N/A",
-                delta="Gate: <= 1.25x",
-            )
-            dcol3.metric(
-                "Consecutive SS_CAMS < 0",
-                f"{int(neg_ss_hours)}h",
-                delta="Gate: < 72h",
-            )
-
-            reasons = drift_data.get("trigger_reasons") or []
-            if reasons:
-                st.markdown("**Active Trigger / Diagnostic Notes:**")
-                for reason in reasons:
-                    st.markdown(f"- {reason}")
-
-            cov_drift = drift_data.get("covariate_drift") or {}
-            regime_res = drift_data.get("regime_residuals") or {}
-            tcol1, tcol2 = st.columns(2)
-            with tcol1:
-                st.markdown("**Covariate Drift (PSI / Wasserstein)**")
-                if cov_drift:
-                    st.dataframe(
-                        _format_nested_metrics_df(cov_drift, "feature"),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-                else:
-                    st.caption("No covariate drift metrics recorded.")
-            with tcol2:
-                st.markdown("**Regime-Stratified Residuals**")
-                if regime_res:
-                    st.dataframe(
-                        _format_nested_metrics_df(regime_res, "regime"),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-                else:
-                    st.caption("No regime residual metrics recorded.")
-
-            if drift_data.get("html"):
-                st.subheader("Evidently Drift & Regression Report")
+    else:
+        d1, d2, d3 = st.columns(3)
+        rolling_mae = drift_data.get("rolling_7d_mae")
+        mae_ratio = drift_data.get("mae_ratio")
+        d1.metric("Rolling 7d MAE", f"{float(rolling_mae):.2f} µg/m³" if rolling_mae is not None else "N/A")
+        d2.metric("MAE ratio vs baseline", f"{float(mae_ratio):.2f}x" if mae_ratio is not None else "N/A",
+                  delta="Gate: <= 1.25x")
+        d3.metric("Consecutive SS_CAMS < 0", f"{int(drift_data.get('consecutive_negative_ss_cams_hours', 0))}h",
+                  delta="Gate: < 72h")
+        for reason in drift_data.get("trigger_reasons") or []:
+            st.markdown(f"- {reason}")
+        c1, c2 = st.columns(2)
+        cov = drift_data.get("covariate_drift") or {}
+        reg = drift_data.get("regime_residuals") or {}
+        with c1:
+            st.markdown("**Covariate drift (PSI / Wasserstein)**")
+            if cov:
+                st.dataframe(_format_nested_metrics_df(cov, "feature"), use_container_width=True, hide_index=True)
+        with c2:
+            st.markdown("**Regime-stratified residuals**")
+            if reg:
+                st.dataframe(_format_nested_metrics_df(reg, "regime"), use_container_width=True, hide_index=True)
+        if drift_data.get("html"):
+            with st.expander("Evidently report"):
                 st.components.v1.html(drift_data["html"], height=650, scrolling=True)
 
-    with tab_alerts:
-        st.subheader("Active & Recent Alert Episodes (2h Persistence / 6h Cooldown)")
-        if alerts_df.empty:
-            st.info("No alert episodes recorded in the current ledger window.")
-        else:
-            city_alerts = (
-                alerts_df[alerts_df["city_id"] == selected_city]
-                if "city_id" in alerts_df.columns
-                else alerts_df
-            )
-            if city_alerts.empty:
-                st.success(f"No threshold-breach episodes active for {city_label}.")
-            else:
-                st.dataframe(city_alerts, use_container_width=True, hide_index=True)
+    st.subheader("Alert episodes (2 h persistence, 6 h cooldown)")
+    city_alerts = alerts_df[alerts_df["city_id"] == city] if not alerts_df.empty and "city_id" in alerts_df.columns else alerts_df
+    if city_alerts.empty:
+        st.caption("No alert episodes for this city in the ledger window.")
+    else:
+        st.dataframe(city_alerts, use_container_width=True, hide_index=True)
 
-        st.divider()
-        st.subheader("Human-in-the-Loop (HITL) Incident Qualification Log")
-        hitl_df = _load_hitl_incidents(ledger_dir, report_dir)
-        if hitl_df.empty:
-            st.info(
-                "No operator HITL incident qualifications recorded yet. Supported tags via "
-                "`pm25_ops.monitoring.hitl.HITLQualificationStore`: "
-                "`true_model_degradation`, `benign_regime_shift`, `policy_shock`, "
-                "`upstream_cams_artifact`."
-            )
-        else:
-            st.dataframe(hitl_df, use_container_width=True, hide_index=True)
-
-    st.caption(
-        "Data sources: Open-Meteo Air Quality (CAMS Global 0.4 deg) & Weather Forecast APIs "
-        "(CC BY 4.0 non-commercial). Core stack is 100% permissive OSI."
-    )
+    st.subheader("Human-in-the-loop incident log")
+    hitl_df = _load_hitl_incidents(ledger_dir, report_dir)
+    if hitl_df.empty:
+        st.caption(
+            "No incident qualifications yet (tags: true_model_degradation, benign_regime_shift,"
+            " policy_shock, upstream_cams_artifact)."
+        )
+    else:
+        st.dataframe(hitl_df, use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":

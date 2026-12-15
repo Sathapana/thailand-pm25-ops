@@ -40,6 +40,11 @@ jobs:
       - name: Run hourly scoring and delayed-actual reconciliation
         env:
           SYNTHETIC_SMOKE: ${{ github.event.inputs.synthetic_smoke || 'false' }}
+          # Hugging Face model repo with champion models (repository variable). Empty means
+          # no download: scoring uses the CAMS/persistence fallback. HF_TOKEN is only needed
+          # for a private repo.
+          PM25_MODEL_REPO: ${{ vars.PM25_MODEL_REPO }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           if [ "$SYNTHETIC_SMOKE" = "true" ]; then
             python -m pm25_ops.scoring.hourly_job \
