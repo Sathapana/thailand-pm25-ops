@@ -188,3 +188,33 @@ def test_dashboard_imports_when_not_run_from_repo_root(tmp_path: Path) -> None:
     out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr[-500:]
     assert out.stdout.strip().endswith("ok")
+
+
+def test_streamlit_cloud_requirements_cover_dashboard_imports_and_nothing_heavy() -> None:
+    """requirements.txt is what Streamlit Cloud installs: every dashboard import, no training stack."""
+    import ast
+    import re
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    imported: set[str] = set()
+    for name in ("dashboard.py", "content.py"):
+        tree = ast.parse((repo / "app" / name).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported.add(node.module.split(".")[0])
+    third_party = imported - set(sys.stdlib_module_names) - {"app", "__future__"}
+    optional = {"duckdb"}  # only for a local hitl.duckdb, guarded by try/except
+
+    reqs = {
+        re.split(r"[<>=!~\[ ;#]", line.strip(), maxsplit=1)[0].lower()
+        for line in (repo / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    assert third_party - optional <= reqs, f"missing from requirements.txt: {third_party - optional - reqs}"
+    assert "pm25_ops" not in third_party
+    assert "pyarrow" in reqs  # pandas.read_parquet engine
+    heavy = {"-e", "mlflow", "lightgbm", "scikit-learn", "fastapi", "duckdb", "pm25_ops"}
+    assert not reqs & heavy, f"dashboard requirements pull in {reqs & heavy}"
