@@ -219,3 +219,21 @@ def test_cli_train_skips_city_with_too_little_ground_truth(raw: pd.DataFrame, tm
     assert not (tmp_path / "models" / "bangkok").exists()  # the published model stays in place
     with pytest.raises(FileNotFoundError):
         hub_registry.push_registry(tmp_path / "models", "u/models")  # never publish an empty index
+
+
+def test_cli_train_defaults_to_active_cities_and_skips_missing(raw: pd.DataFrame, tmp_path: Path, capsys) -> None:
+    """The weekly retraining trains every active city; a new one without history is skipped."""
+    from pm25_ops.config import active_city_ids
+
+    data_dir = tmp_path / "processed"
+    data_dir.mkdir()
+    raw.to_parquet(data_dir / "bangkok.parquet", index=False)
+    args = ["train", "--horizons", "6", "--data-dir", str(data_dir), "--model-dir", str(tmp_path / "models")]
+    with pytest.raises(FileNotFoundError):
+        hub_registry.main(args)  # without the flag a missing dataset is a mistake
+    assert hub_registry.main([*args, "--skip-missing"]) == 0
+    assert (tmp_path / "models" / "bangkok" / "h6" / "model.json").exists()
+    out = capsys.readouterr().out
+    for city in active_city_ids():
+        if city != "bangkok":
+            assert f"{city}: no dataset" in out

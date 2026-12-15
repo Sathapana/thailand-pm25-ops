@@ -58,6 +58,8 @@ ERA5_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 DEFAULT_CITIES: dict[str, tuple[float, float]] = {
     "bangkok": (13.7563, 100.5018),
     "chiang_mai": (18.7883, 98.9853),
+    "chiang_rai": (19.9105, 99.8406),
+    "nan": (18.7756, 100.7730),
     "khon_kaen": (16.4322, 102.8236),
     "hat_yai": (7.0086, 100.4747),
     "rayong": (12.6814, 101.2816),

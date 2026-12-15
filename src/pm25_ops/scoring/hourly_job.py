@@ -23,7 +23,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from pm25_ops.config import StationTargetConfig, load_station_targets
+from pm25_ops.config import StationTargetConfig, active_city_ids, load_station_targets
 from pm25_ops.features.fire import compute_fire_features
 from pm25_ops.features.pipeline import (
     build_features,
@@ -170,7 +170,7 @@ def generate_synthetic_live_window(
     idx = np.arange(total_hours, dtype=float)
 
     # City-specific baseline meteorology & haze profile
-    is_northern = city_id.lower() in {"chiang_mai", "khon_kaen"}
+    is_northern = city_id.lower() in {"chiang_mai", "chiang_rai", "nan", "khon_kaen"}
     base_pm = 42.0 if is_northern else 30.0
     episode_boost = 38.0 if is_northern else 24.0
 
@@ -942,8 +942,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cities",
         nargs="+",
-        default=["bangkok", "chiang_mai"],
-        help="List of city IDs to score (default: bangkok chiang_mai).",
+        default=None,
+        help="City IDs to score (default: every city marked active in --config).",
     )
     parser.add_argument(
         "--horizons",
@@ -1022,7 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = _build_arg_parser().parse_args(argv)
     result = run_hourly_job(
-        cities=args.cities,
+        cities=args.cities or active_city_ids(args.config),
         horizons=args.horizons,
         duckdb_path=args.duckdb_path,
         ledger_dir=args.ledger_dir,

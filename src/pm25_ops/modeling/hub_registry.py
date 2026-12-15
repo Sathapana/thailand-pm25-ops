@@ -469,8 +469,14 @@ def pull_registry(
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
-    for city in args.cities:
+    from pm25_ops.config import active_city_ids
+
+    for city in args.cities or active_city_ids():
         path = Path(args.data_dir) / f"{city}.parquet"
+        if not path.exists() and args.skip_missing:
+            # A newly added city with no history yet keeps serving the fallback.
+            print(f"{city}: no dataset at {path}; skipped")
+            continue
         if not path.exists():
             raise FileNotFoundError(
                 f"{path} not found. Build it with `python -m pm25_ops.ingestion.stations build-dataset --city {city}`."
@@ -509,7 +515,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
 
     train = sub.add_parser("train", help="Train and export champions from processed datasets.")
-    train.add_argument("--cities", nargs="+", default=["bangkok", "chiang_mai"])
+    train.add_argument(
+        "--cities", nargs="+", default=None, help="Default: every city marked active in configs/cities.yaml."
+    )
     train.add_argument("--horizons", nargs="+", type=int, default=[6, 24])
     train.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
     train.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
@@ -519,6 +527,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=24 * 21,
         help="Skip a city with fewer hours of ground truth (default: 504 = 3 weeks).",
+    )
+    train.add_argument(
+        "--skip-missing",
+        action="store_true",
+        help="Skip a city without a processed dataset instead of failing.",
     )
     train.set_defaults(func=_cmd_train)
 

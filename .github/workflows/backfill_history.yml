@@ -1,0 +1,76 @@
+name: Backfill City History (Hugging Face Dataset)
+
+# Run once after adding a city to configs/cities.yaml: fetches its CAMS air-quality and
+# weather history from Open-Meteo plus the ~75 days of station readings that Air4Thai
+# keeps, and adds them to the persisted history so the weekly retraining can learn it.
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Space-separated city IDs from configs/cities.yaml"
+        required: true
+        default: "chiang_rai nan khon_kaen hat_yai rayong"
+        type: string
+      days:
+        description: "Days of Open-Meteo history (CAMS + historical weather forecasts)"
+        required: false
+        default: "730"
+        type: string
+
+# Same group as the hourly job: both push to the dataset, and a push from a run that
+# pulled before the other pushed would drop the other's rows from the current month.
+concurrency:
+  group: hourly-pm25-scoring
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install pm25_ops package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Check configuration
+        run: |
+          if [ -z "$HF_DATASET_REPO" ] || [ -z "$HF_TOKEN" ]; then
+            echo "::error::Set the HF_DATASET_REPO variable and the HF_TOKEN secret."
+            exit 1
+          fi
+
+      - name: Restore history from Hugging Face Dataset
+        run: python -m pm25_ops.storage.hf_history pull --db-path data/pm25_ops.duckdb
+
+      - name: Backfill Open-Meteo and Air4Thai history
+        env:
+          CITIES: ${{ inputs.cities }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          for city in $CITIES; do
+            echo "::group::$city"
+            python -m pm25_ops.ingestion.open_meteo --city "$city" --mode backfill \
+              --days "$DAYS" --skip-era5 --db-path data/pm25_ops.duckdb
+            python -m pm25_ops.ingestion.stations backfill --city "$city" --days 75 \
+              --db-path data/pm25_ops.duckdb
+            echo "::endgroup::"
+          done
+
+      - name: Push history to Hugging Face Dataset
+        run: python -m pm25_ops.storage.hf_history push --db-path data/pm25_ops.duckdb

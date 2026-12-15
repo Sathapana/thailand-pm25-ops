@@ -223,8 +223,28 @@ assert core_duckdb_mb < 25.0
 assert scaled_parquet_mb < 10.0
 assert scaled_duckdb_mb < 50.0
 
+# Active fleet: every city marked active in configs/cities.yaml (what the hourly job serves),
+# plus the one-off 2-year backfill of the cities beyond the original two.
+import re  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+_cities_yaml = (Path(__file__).resolve().parents[1] / "configs" / "cities.yaml").read_text(encoding="utf-8")
+CITIES_ACTIVE = len(re.findall(r"^\s+active:\s*true\s*$", _cities_yaml, flags=re.MULTILINE))
+active_calls_per_day = steady_state_daily_weight(CITIES_ACTIVE)
+active_daily_pct = active_calls_per_day / OPEN_METEO_DAILY_CAP * 100.0
+active_monthly_pct = active_calls_per_day * DAYS_IN_MAX_MONTH / OPEN_METEO_MONTHLY_CAP_EFFECTIVE * 100.0
+new_city_backfill_weight = backfill_weighted_calls(max(CITIES_ACTIVE - CITIES_CORE, 0))
+assert CITIES_ACTIVE >= 1
+assert active_daily_pct < 20.0, f"{CITIES_ACTIVE}-city daily quota usage too high: {active_daily_pct:.2f}%"
+assert active_monthly_pct < 20.0, f"{CITIES_ACTIVE}-city monthly quota usage too high: {active_monthly_pct:.2f}%"
+assert steady_state_daily_weight(CITIES_ACTIVE) / 24.0 < OPEN_METEO_HOURLY_CAP
+# The backfill workflow runs once on top of a normal day; together they must stay well under the cap.
+assert active_calls_per_day + new_city_backfill_weight < OPEN_METEO_DAILY_CAP * 0.5
+
 print(
     "QUOTA_OK: "
+    f"active {CITIES_ACTIVE}-city steady={active_calls_per_day:.0f}/{OPEN_METEO_DAILY_CAP}/day ({active_daily_pct:.2f}%), "
+    f"new-city backfill={new_city_backfill_weight:.0f} weighted calls; "
     f"2-city steady={core_calls_per_day:.0f}/{OPEN_METEO_DAILY_CAP}/day ({core_daily_pct:.2f}%), "
     f"{core_calls_per_month:,.0f}/{OPEN_METEO_MONTHLY_CAP_EFFECTIVE:,}/mo ({core_monthly_pct:.2f}%); "
     f"5-city steady={scaled_calls_per_day:.0f}/{OPEN_METEO_DAILY_CAP}/day ({scaled_daily_pct:.2f}%); "

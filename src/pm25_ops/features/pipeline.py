@@ -322,7 +322,7 @@ def build_features(
     # 2. Deterministic Asia/Bangkok calendar features for target_time_utc (zero future data leakage)
     target_bkk = _to_bangkok_tz(work["target_time_utc"])
     hour = target_bkk.dt.hour.astype(float)
-    dow = target_bkk.dt.dayofweek.astype(float)
+    dow = target_bkk.dt.day_of_week.astype(float)
     month = (target_bkk.dt.month - 1).astype(float)
 
     work["hour_bkk_sin"] = np.sin(2.0 * np.pi * hour / 24.0)

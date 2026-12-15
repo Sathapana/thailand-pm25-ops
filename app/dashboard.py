@@ -27,6 +27,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from app.content import CITY_NAMES, city_name, order_cities  # noqa: E402
+
 THAI_PCD_ORANGE = 37.5
 US_EPA_UNHEALTHY = 55.4
 THAI_PCD_RED = 75.1
@@ -37,13 +39,8 @@ DEFAULT_REPORT_DIR = Path("data/reports")
 DEFAULT_HF_CACHE_DIR = Path(tempfile.gettempdir()) / "pm25_ops_hf_ledgers"
 LEDGER_REFRESH_SECONDS = 600
 
-CITY_DISPLAY_NAMES: dict[str, str] = {
-    "bangkok": "Bangkok",
-    "chiang_mai": "Chiang Mai",
-    "khon_kaen": "Khon Kaen",
-    "hat_yai": "Hat Yai",
-    "rayong": "Rayong",
-}
+# English names, kept for the static site builder; the dashboard uses content.city_name.
+CITY_DISPLAY_NAMES: dict[str, str] = {city: names["en"] for city, names in CITY_NAMES.items()}
 
 
 def _normalize_utc_columns(df: pd.DataFrame, cols: tuple[str, ...]) -> pd.DataFrame:
@@ -1026,7 +1023,7 @@ def latest_explanation(explanations: pd.DataFrame, city_id: str, horizon_h: int)
 
 _CYCLE_VALUE = {
     "hour_bkk": lambda t: float(t.hour),
-    "dow_bkk": lambda t: float(t.dayofweek),
+    "dow_bkk": lambda t: float(t.day_of_week),
     "month_bkk": lambda t: float(t.month),
 }
 
@@ -1515,10 +1512,10 @@ def main() -> None:
     observations_df: pd.DataFrame = data.get("observations", pd.DataFrame())
     alerts_df: pd.DataFrame = data["alerts"]
 
-    cities = sorted(
+    cities = order_cities(
         set(predictions_df["city_id"].dropna().unique().tolist())
         if not predictions_df.empty and "city_id" in predictions_df.columns
-        else []
+        else set()
     ) or ["bangkok", "chiang_mai"]
 
     top_left, top_city, top_lang = st.columns([5, 2, 1.4])
@@ -1527,7 +1524,7 @@ def main() -> None:
                         horizontal=True, label_visibility="collapsed")
     with top_city:
         city = st.selectbox(tr("city", lang), options=cities,
-                            format_func=lambda c: CITY_DISPLAY_NAMES.get(c, c.replace("_", " ").title()))
+                            format_func=lambda c: city_name(c, lang))
     with top_left:
         st.title(tr("page_title", lang))
     st.markdown(tr("tagline", lang))

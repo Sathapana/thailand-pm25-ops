@@ -1,7 +1,12 @@
 # Multi-city configuration for hourly PM2.5 forecasting
-# Level 1 active: Bangkok
-# Level 2 active: Bangkok, Chiang Mai
-# Level 3 fleet:  Khon Kaen, Hat Yai, Rayong
+# Level 1: Bangkok
+# Level 2: Chiang Mai
+# Level 3 fleet: Chiang Rai, Nan (northern burning season), Khon Kaen (northeast),
+#                Rayong (Eastern Seaboard industry), Hat Yai (south, transboundary haze)
+#
+# `active: true` is the single list of cities that the hourly job, the weekly retraining
+# and the dashboard serve (pm25_ops.config.active_city_ids). Every active city needs
+# Air4Thai monitors in configs/stations.yaml.
 
 cities:
   bangkok:
@@ -20,13 +25,29 @@ cities:
     level: 2
     active: true
 
+  chiang_rai:
+    name: Chiang Rai
+    latitude: 19.9105
+    longitude: 99.8406
+    timezone: Asia/Bangkok
+    level: 3
+    active: true
+
+  nan:
+    name: Nan
+    latitude: 18.7756
+    longitude: 100.7730
+    timezone: Asia/Bangkok
+    level: 3
+    active: true
+
   khon_kaen:
     name: Khon Kaen
     latitude: 16.4322
     longitude: 102.8236
     timezone: Asia/Bangkok
     level: 3
-    active: false
+    active: true
 
   hat_yai:
     name: Hat Yai
@@ -34,7 +55,7 @@ cities:
     longitude: 100.4747
     timezone: Asia/Bangkok
     level: 3
-    active: false
+    active: true
 
   rayong:
     name: Rayong
@@ -42,4 +63,4 @@ cities:
     longitude: 101.2816
     timezone: Asia/Bangkok
     level: 3
-    active: false
+    active: true
