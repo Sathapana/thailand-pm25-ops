@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import pickle
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ from pm25_ops.ingestion.open_meteo import (
 )
 from pm25_ops.ingestion.schemas import AirQualitySchema, PredictionSchema, WeatherSchema
 from pm25_ops.ingestion.stations import fetch_city_station_history
+from pm25_ops.modeling.hub_registry import load_registry_model, pull_registry
 from pm25_ops.monitoring.alerts import AlertEngine
 from pm25_ops.storage.duckdb_store import DuckDBStore
 
@@ -74,6 +76,7 @@ class HourlyJobResult:
     target_source: str
     station_rows_upserted: int
     fire_hotspots_upserted: int
+    model_revision: str | None
     city_target_sources: dict[str, str]
     duckdb_path: Path
     ledger_dir: Path
@@ -291,39 +294,8 @@ def _try_load_model_artifact(
     return None, None
 
 
-def _predict_with_artifact_or_fallback(
-    feat_df: pd.DataFrame,
-    *,
-    city_id: str,
-    horizon_h: int,
-    model_dir: Path | None = None,
-) -> tuple[pd.Series, str]:
-    """Predict PM2.5 using a trained model artifact if available, else CAMS/persistence fallback."""
-    artifact, artifact_name = _try_load_model_artifact(
-        model_dir, city_id=city_id, horizon_h=horizon_h
-    )
-    if artifact is not None and artifact_name is not None:
-        try:
-            model = artifact["model"] if isinstance(artifact, dict) and "model" in artifact else artifact
-            feature_cols = (
-                artifact.get("feature_columns")
-                if isinstance(artifact, dict)
-                else None
-            ) or get_feature_columns(feat_df, include_cams=True)
-            x_mat = feat_df.reindex(columns=feature_cols).astype(float).ffill().bfill().fillna(0.0)
-            raw_pred = np.asarray(model.predict(x_mat), dtype=float)
-            if isinstance(artifact, dict) and artifact.get("target_mode") == "cams_residual":
-                cams_vals = feat_df["cams_pm2_5_forecast"].fillna(feat_df["pm2_5_current"]).to_numpy(dtype=float)
-                raw_pred = cams_vals + raw_pred
-            return pd.Series(np.clip(raw_pred, 0.0, None), index=feat_df.index), artifact_name
-        except Exception as exc:  # pragma: no cover
-            logger.warning(
-                "Model artifact %s failed during inference (%s); falling back to CAMS/persistence.",
-                artifact_name,
-                exc,
-            )
-
-    # Deterministic CAMS + persistence fallback (horizon-aware weighting, zero negative outputs)
+def _fallback_blend(feat_df: pd.DataFrame, horizon_h: int) -> pd.Series:
+    """Deterministic CAMS + persistence blend used when no trained model can serve."""
     current = feat_df["pm2_5_current"].astype(float)
     cams = feat_df["cams_pm2_5_forecast"].astype(float) if "cams_pm2_5_forecast" in feat_df.columns else pd.Series(np.nan, index=feat_df.index)
     roll_24 = feat_df["pm2_5_roll_mean_24h"].astype(float) if "pm2_5_roll_mean_24h" in feat_df.columns else current
@@ -342,9 +314,80 @@ def _predict_with_artifact_or_fallback(
             0.70 * cams + 0.15 * current + 0.15 * roll_24,
             0.50 * current + 0.50 * roll_24,
         )
+    return pd.Series(np.clip(blended, 0.0, None), index=feat_df.index, dtype=float)
 
-    preds = pd.Series(np.clip(blended, 0.0, None), index=feat_df.index, dtype=float)
-    return preds, "cams_persistence_fallback"
+
+def _predict_with_artifact_or_fallback(
+    feat_df: pd.DataFrame,
+    *,
+    city_id: str,
+    horizon_h: int,
+    model_dir: Path | None = None,
+) -> tuple[pd.Series, str, pd.DataFrame | None]:
+    """Predict PM2.5 with the registry champion, a legacy artifact, or the CAMS/persistence blend.
+
+    Returns ``(y_pred, model_name, intervals)``; ``intervals`` holds calibrated
+    ``pred_lower_80 / pred_upper_80 / pred_lower_90 / pred_upper_90`` for registry models and
+    is ``None`` otherwise. Rows a model cannot score (e.g. CAMS missing for a CAMS-residual
+    model) get the fallback value, so no prediction is ever NaN.
+    """
+    fallback = _fallback_blend(feat_df, horizon_h)
+
+    try:
+        registry_model = load_registry_model(model_dir, city_id, horizon_h)
+    except Exception as exc:  # corrupt or incompatible registry files
+        logger.warning("Registry model for %s +%dh could not be loaded (%s).", city_id, horizon_h, exc)
+        registry_model = None
+    if registry_model is not None:
+        missing = registry_model.missing_required(feat_df)
+        if missing:
+            logger.warning(
+                "Registry model %s for %s +%dh needs missing columns %s; using fallback.",
+                registry_model.name, city_id, horizon_h, missing,
+            )
+        else:
+            try:
+                raw = pd.Series(registry_model.predict(feat_df), index=feat_df.index, dtype=float)
+                n_bad = int(raw.isna().sum())
+                if n_bad:
+                    logger.warning("%d rows not scorable by %s; using fallback for them.", n_bad, registry_model.name)
+                preds = raw.fillna(fallback)
+                intervals = registry_model.intervals(preds.to_numpy(dtype=float))
+                intervals.index = feat_df.index
+                return preds, registry_model.name, intervals
+            except Exception as exc:
+                logger.warning(
+                    "Registry model %s failed during inference (%s); using fallback.",
+                    registry_model.name, exc,
+                )
+
+    artifact, artifact_name = _try_load_model_artifact(
+        model_dir, city_id=city_id, horizon_h=horizon_h
+    )
+    if artifact is not None and artifact_name is not None:
+        try:
+            model = artifact["model"] if isinstance(artifact, dict) and "model" in artifact else artifact
+            feature_cols = (
+                artifact.get("feature_columns")
+                if isinstance(artifact, dict)
+                else None
+            ) or get_feature_columns(feat_df, include_cams=True)
+            # Forward-fill only: rows are issue times, so a later row is information from the future.
+            x_mat = feat_df.reindex(columns=feature_cols).astype(float).ffill().fillna(0.0)
+            raw_pred = np.asarray(model.predict(x_mat), dtype=float)
+            if isinstance(artifact, dict) and artifact.get("target_mode") == "cams_residual":
+                cams_vals = feat_df["cams_pm2_5_forecast"].fillna(feat_df["pm2_5_current"]).to_numpy(dtype=float)
+                raw_pred = cams_vals + raw_pred
+            preds = pd.Series(np.clip(raw_pred, 0.0, None), index=feat_df.index).fillna(fallback)
+            return preds, artifact_name, None
+        except Exception as exc:  # pragma: no cover
+            logger.warning(
+                "Model artifact %s failed during inference (%s); falling back to CAMS/persistence.",
+                artifact_name,
+                exc,
+            )
+
+    return fallback, "cams_persistence_fallback", None
 
 
 def _build_city_predictions(
@@ -393,15 +436,23 @@ def _build_city_predictions(
             continue
 
         feats["cams_pm2_5_forecast"] = feats["target_time_utc"].map(cams_lookup).astype(float)
-        y_pred, model_name = _predict_with_artifact_or_fallback(
+        y_pred, model_name, intervals = _predict_with_artifact_or_fallback(
             feats,
             city_id=city_id,
             horizon_h=int(horizon_h),
             model_dir=model_dir,
         )
 
-        # Simple deterministic 80% uncertainty envelope (+/- max(3.0, 15% of pred))
-        spread = np.maximum(3.0, 0.15 * y_pred.to_numpy(dtype=float))
+        y_vals = y_pred.to_numpy(dtype=float)
+        if intervals is not None:
+            # Split-conformal 80% band calibrated on the champion's out-of-fold errors.
+            lower = intervals["pred_lower_80"].to_numpy(dtype=float)
+            upper = intervals["pred_upper_80"].to_numpy(dtype=float)
+        else:
+            # Uncalibrated envelope for the fallback (+/- max(3.0, 15% of pred)).
+            spread = np.maximum(3.0, 0.15 * y_vals)
+            lower = np.clip(y_vals - spread, 0.0, None)
+            upper = y_vals + spread
         pred_frame = pd.DataFrame(
             {
                 "city_id": feats["city_id"].astype(str),
@@ -411,8 +462,8 @@ def _build_city_predictions(
                 "model_name": model_name,
                 "y_pred": y_pred.to_numpy(dtype=float),
                 "cams_pm2_5_forecast": feats["cams_pm2_5_forecast"].to_numpy(dtype=float),
-                "y_pred_lower": np.clip(y_pred.to_numpy(dtype=float) - spread, 0.0, None),
-                "y_pred_upper": np.clip(y_pred.to_numpy(dtype=float) + spread, 0.0, None),
+                "y_pred_lower": lower,
+                "y_pred_upper": upper,
             }
         )
         frames.append(pred_frame)
@@ -490,8 +541,14 @@ def run_hourly_job(
     target_source: str = "station",
     stations_config_path: str | Path | None = None,
     station_history_days: int = DEFAULT_STATION_HISTORY_DAYS,
+    model_repo: str | None = None,
 ) -> HourlyJobResult:
-    """Execute the end-to-end hourly scoring, reconciliation, alert, and Parquet ledger job."""
+    """Execute the end-to-end hourly scoring, reconciliation, alert, and Parquet ledger job.
+
+    ``model_repo`` (or env ``PM25_MODEL_REPO``) names a Hugging Face model repo; its champion
+    models are downloaded into ``model_dir`` before scoring. A failed download is logged and
+    scoring continues with whatever is already in ``model_dir`` (or the fallback blend).
+    """
     city_list = tuple(str(c).strip().lower() for c in cities)
     horizon_list = tuple(int(h) for h in horizons)
     if not city_list:
@@ -511,6 +568,14 @@ def run_hourly_job(
     out_ledger_dir = Path(ledger_dir)
     out_ledger_dir.mkdir(parents=True, exist_ok=True)
     resolved_model_dir = Path(model_dir) if model_dir is not None else None
+    model_revision: str | None = None
+    repo = model_repo if model_repo is not None else os.getenv("PM25_MODEL_REPO", "")
+    if repo and not synthetic_smoke and resolved_model_dir is not None:
+        try:
+            model_revision = pull_registry(repo, resolved_model_dir)
+            logger.info("Pulled champion models from %s @ %s", repo, model_revision[:7])
+        except Exception as exc:
+            logger.warning("Could not pull models from %s (%s); using local models/fallback.", repo, exc)
 
     city_coords = load_city_coordinates(config_path)
     mode = "synthetic_smoke" if synthetic_smoke else "live"
@@ -699,6 +764,7 @@ def run_hourly_job(
         target_source=target_source,
         station_rows_upserted=total_station_upserted,
         fire_hotspots_upserted=total_fire_upserted,
+        model_revision=model_revision,
         city_target_sources=city_target_sources,
         duckdb_path=db_path,
         ledger_dir=out_ledger_dir,
@@ -756,6 +822,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional directory containing serialized model artifacts.",
     )
     parser.add_argument(
+        "--model-repo",
+        default=None,
+        help="Hugging Face model repo with champion models, downloaded into --model-dir before"
+        " scoring (default: env PM25_MODEL_REPO; empty disables).",
+    )
+    parser.add_argument(
         "--config",
         default="configs/cities.yaml",
         help="Path to cities YAML config (default: configs/cities.yaml).",
@@ -809,6 +881,7 @@ def main(argv: list[str] | None = None) -> int:
         duckdb_path=args.duckdb_path,
         ledger_dir=args.ledger_dir,
         model_dir=args.model_dir,
+        model_repo=args.model_repo,
         config_path=args.config,
         synthetic_smoke=args.synthetic_smoke,
         as_of_utc=args.as_of_utc,
@@ -832,6 +905,7 @@ def main(argv: list[str] | None = None) -> int:
                 "target_source": result.target_source,
                 "station_rows_upserted": result.station_rows_upserted,
                 "fire_hotspots_upserted": result.fire_hotspots_upserted,
+                "model_revision": result.model_revision,
                 "city_target_sources": result.city_target_sources,
                 "daily_quota_pct": result.quota_status["daily_quota_pct"],
                 "ledger_dir": str(result.ledger_dir),

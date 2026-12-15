@@ -227,6 +227,65 @@ class LightGBMForecaster:
         return np.clip(np.asarray(preds, dtype=float), 0.0, None)
 
 
+def build_model_factories(
+    feature_cols: list[str],
+    *,
+    has_cams: bool,
+    lgbm_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Candidate models for one horizon: zero-ML floors, ridge and both LightGBM modes."""
+    factories: dict[str, Any] = {
+        "persistence": lambda: PersistenceBaseline(),
+        "seasonal_naive_24h": lambda: SeasonalNaive24hBaseline(),
+        "ridge": lambda: RidgeBaseline(alpha=10.0, feature_cols=feature_cols),
+        "lgbm_direct": lambda: LightGBMForecaster(
+            mode="direct", feature_cols=feature_cols, params=lgbm_params
+        ),
+    }
+    if has_cams:
+        factories["raw_cams"] = lambda: RawCamsBaseline()
+        factories["lgbm_cams_residual"] = lambda: LightGBMForecaster(
+            mode="cams_residual", feature_cols=feature_cols, params=lgbm_params
+        )
+    return factories
+
+
+def cross_validate_models(
+    feat_df: pd.DataFrame,
+    folds: list[TimeSeriesFold],
+    model_factories: dict[str, Any],
+    *,
+    has_cams: bool,
+) -> dict[str, dict[str, Any]]:
+    """Expanding-window CV for every candidate; keeps out-of-fold arrays for calibration.
+
+    Returns ``{name: {"metrics", "oof_true", "oof_pred"}}``.
+    """
+    results: dict[str, dict[str, Any]] = {}
+    for model_name, factory in model_factories.items():
+        oof_true: list[np.ndarray] = []
+        oof_pred: list[np.ndarray] = []
+        oof_cams: list[np.ndarray] = []
+        for fold in folds:
+            train_df = feat_df.iloc[fold.train_idx]
+            val_df = feat_df.iloc[fold.val_idx]
+            model = factory()
+            model.fit(train_df, train_df[TARGET_COL])
+            oof_true.append(val_df[TARGET_COL].to_numpy(dtype=float))
+            oof_pred.append(np.asarray(model.predict(val_df), dtype=float))
+            if has_cams:
+                oof_cams.append(val_df[CAMS_COL].to_numpy(dtype=float))
+        y_true_all = np.concatenate(oof_true)
+        y_pred_all = np.concatenate(oof_pred)
+        y_cams_all = np.concatenate(oof_cams) if has_cams else None
+        results[model_name] = {
+            "metrics": compute_metrics(y_true_all, y_pred_all, y_cams=y_cams_all),
+            "oof_true": y_true_all,
+            "oof_pred": y_pred_all,
+        }
+    return results
+
+
 def _log_to_mlflow_or_local(
     tracking_uri: str,
     experiment_name: str,
@@ -308,45 +367,10 @@ def train_and_evaluate_horizon(
     if not folds:
         raise RuntimeError(f"No valid expanding-window CV folds produced for horizon={horizon_h}h.")
 
-    model_factories: dict[str, Any] = {
-        "persistence": lambda: PersistenceBaseline(),
-        "seasonal_naive_24h": lambda: SeasonalNaive24hBaseline(),
-        "ridge": lambda: RidgeBaseline(alpha=10.0, feature_cols=feature_cols),
-        "lgbm_direct": lambda: LightGBMForecaster(
-            mode="direct", feature_cols=feature_cols, params=lgbm_params
-        ),
-    }
-    if has_cams:
-        model_factories["raw_cams"] = lambda: RawCamsBaseline()
-        model_factories["lgbm_cams_residual"] = lambda: LightGBMForecaster(
-            mode="cams_residual", feature_cols=feature_cols, params=lgbm_params
-        )
-
-    cv_results: dict[str, dict[str, Any]] = {}
-    for model_name, factory in model_factories.items():
-        oof_true: list[np.ndarray] = []
-        oof_pred: list[np.ndarray] = []
-        oof_cams: list[np.ndarray] = []
-
-        for fold in folds:
-            train_df = feat_df.iloc[fold.train_idx]
-            val_df = feat_df.iloc[fold.val_idx]
-
-            model = factory()
-            model.fit(train_df, train_df[TARGET_COL])
-            preds = model.predict(val_df)
-
-            oof_true.append(val_df[TARGET_COL].to_numpy(dtype=float))
-            oof_pred.append(np.asarray(preds, dtype=float))
-            if has_cams:
-                oof_cams.append(val_df[CAMS_COL].to_numpy(dtype=float))
-
-        y_true_all = np.concatenate(oof_true)
-        y_pred_all = np.concatenate(oof_pred)
-        y_cams_all = np.concatenate(oof_cams) if has_cams else None
-        metrics = compute_metrics(y_true_all, y_pred_all, y_cams=y_cams_all)
-
-        run_id = _log_to_mlflow_or_local(
+    model_factories = build_model_factories(feature_cols, has_cams=has_cams, lgbm_params=lgbm_params)
+    cv_results = cross_validate_models(feat_df, folds, model_factories, has_cams=has_cams)
+    for model_name, result in cv_results.items():
+        result["run_id"] = _log_to_mlflow_or_local(
             tracking_uri=tracking_uri,
             experiment_name=experiment_name,
             run_name=f"{city_id}_h{horizon_h}_{model_name}",
@@ -358,10 +382,9 @@ def train_and_evaluate_horizon(
                 "n_features": len(feature_cols),
                 "target_source": target_source,
             },
-            metrics=metrics,
+            metrics=result["metrics"],
             artifact_obj=None,
         )
-        cv_results[model_name] = {"metrics": metrics, "run_id": run_id}
 
     # Select winning LightGBM variant (lowest CV MAE) and fit final production artifact on full data
     lgbm_candidates = [m for m in ("lgbm_cams_residual", "lgbm_direct") if m in cv_results]

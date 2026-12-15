@@ -125,6 +125,21 @@ In production, `.github/workflows/hourly_score.yml` runs this job on an hourly c
 
 ### 3. Local Streamlit Dashboard & Docker Compose
 
+The dashboard (`app/dashboard.py`, copy in `app/content.py`, Thai/English) is written for
+people who do not know the project:
+
+- **Headline**: the latest station measurement, the forecast 6 h and 24 h ahead with its
+  likely range, each with its Thai PCD color level, plus health advice for the peak of the
+  next 24 h.
+- **Timeline**: the last 48 h measured, joined to the next 24 h forecast. Each future hour
+  uses the most recent issue covering it (+6 h model for the first 6 h, +24 h after that).
+- **How accurate?**: plain-language error vs. raw CAMS, the share of hours where the color
+  level was right, and past forecasts vs. what was measured.
+- **How it works** and **For operators**: purpose, data, pipeline and limits; then drift,
+  alerts and quota.
+- It states which model is serving. Today that is the CAMS + persistence fallback,
+  because no trained artifact is deployed to the hourly job.
+
 ```bash
 pip install -e ".[dev,dashboard]"
 streamlit run app/dashboard.py
@@ -262,3 +277,36 @@ Caveats:
 - **No measured gain yet.** On 75 days of real Oct–Dec data the AOD/NO2/CO/traffic
   features moved CV MAE by only ±0.1–0.17 µg/m³. Fire features need a FIRMS backfill and a
   burning season (Feb–Apr, Golden Events #2/#4) to be evaluated.
+
+### 5. Model Registry on Hugging Face (`pm25_ops.modeling.hub_registry`)
+
+How a trained model reaches the hourly job. Before this, training wrote pickles into a local
+`mlruns/` that nothing deployed, so live scoring always used the CAMS + persistence fallback.
+
+```bash
+# 1. Train: CV every servable candidate, keep the lowest out-of-fold MAE, refit on all data
+python -m pm25_ops.modeling.hub_registry train --cities bangkok chiang_mai
+# 2. Publish to a Hugging Face model repo (needs `hf auth login` or HF_TOKEN with write access)
+python -m pm25_ops.modeling.hub_registry push --repo-id <user>/thailand-pm25-models
+# 3. Serve: set the repository variable PM25_MODEL_REPO=<user>/thailand-pm25-models.
+#    The hourly job pulls the champions (no token for a public repo) before scoring.
+python -m pm25_ops.scoring.hourly_job --model-repo <user>/thailand-pm25-models
+```
+
+- **Champion = lowest CV MAE among every servable model**: persistence, same hour yesterday,
+  raw CAMS, ridge, LightGBM direct and LightGBM CAMS-residual. A simple model wins when it is
+  genuinely better. On 75 days of real Oct–Dec data that is ridge for all four city/horizon
+  pairs (e.g. Bangkok +6h CV MAE 5.72 vs raw CAMS 7.83 µg/m³).
+- **No pickle.** `model.json` holds features, CV results of all candidates, training window
+  and ridge coefficients. LightGBM boosters are saved in LightGBM's text format. Nothing
+  executes code when loaded, so downloading from a public hub is safe.
+- **Calibrated range.** The forecast band is split-conformal: the 80%/90% quantiles of the
+  champion's out-of-fold absolute errors. It replaces the fixed ±15%.
+- **Fails safe.** If the download fails, a required feature is missing or a row cannot be
+  scored (e.g. CAMS missing for a residual model), that row uses the fallback blend.
+  Predictions record the model as `ridge@2026-12-15+<revision>`.
+- Each pull is pinned to the commit sha the Hub reports and written to
+  `artifacts/models/.registry_revision`.
+- **Not automated yet.** The CI runner starts with an empty database, so retraining still
+  runs on a machine with the backfilled data. Automating it needs persisted history
+  (e.g. a Hugging Face Dataset).

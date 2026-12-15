@@ -39,6 +39,9 @@ jobs:
           pip install -e .
 
       - name: Score live Open-Meteo feeds & evaluate drift
+        env:
+          PM25_MODEL_REPO: ${{ vars.PM25_MODEL_REPO }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           python -m pm25_ops.scoring.hourly_job --cities bangkok chiang_mai --horizons 6 24
           python -m pm25_ops.monitoring.drift --ledger-dir data/ledgers --output-dir data/reports
