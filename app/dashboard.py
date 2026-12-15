@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
+import tempfile
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
@@ -19,11 +21,21 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+# `streamlit run app/dashboard.py` puts only app/ on sys.path, and Streamlit Cloud does not
+# run from the repo root, so `import app.content` needs the repo root added explicitly.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 THAI_PCD_ORANGE = 37.5
 US_EPA_UNHEALTHY = 55.4
 THAI_PCD_RED = 75.1
 DEFAULT_LEDGER_DIR = Path("data/ledgers")
 DEFAULT_REPORT_DIR = Path("data/reports")
+# Ledgers downloaded from the Hugging Face Dataset live apart from DEFAULT_LEDGER_DIR, so a
+# download never shadows local ledgers and is fetched again on the next refresh.
+DEFAULT_HF_CACHE_DIR = Path(tempfile.gettempdir()) / "pm25_ops_hf_ledgers"
+LEDGER_REFRESH_SECONDS = 600
 
 CITY_DISPLAY_NAMES: dict[str, str] = {
     "bangkok": "Bangkok",
@@ -255,35 +267,50 @@ def _download_hf_ledgers(hf_dataset_repo: str, cache_dir: Path, timeout_sec: flo
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "pm25-ops-dashboard/0.1"})
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-                dest.write_bytes(resp.read())
+                payload = resp.read()
+            # Write then rename, so a concurrent reader never sees a half-written file.
+            tmp = dest.with_name(dest.name + ".part")
+            tmp.write_bytes(payload)
+            os.replace(tmp, dest)
             downloaded_any = True
         except (urllib.error.URLError, TimeoutError, OSError):
             continue
     return downloaded_any
 
 
+def _has_ledgers(path: Path) -> bool:
+    return (path / "reconciled.parquet").exists() or (path / "predictions.parquet").exists()
+
+
 def load_ledger_data(
     ledger_dir: str | Path = DEFAULT_LEDGER_DIR,
     *,
     hf_dataset_repo: str | None = None,
+    hf_cache_dir: str | Path = DEFAULT_HF_CACHE_DIR,
 ) -> dict[str, Any]:
-    """Load persisted Parquet/JSON ledgers or fall back cleanly to Demo Mode."""
+    """Load persisted Parquet/JSON ledgers or fall back cleanly to Demo Mode.
+
+    Local ledgers in ``ledger_dir`` win. Otherwise the ledgers are downloaded afresh from
+    the Hugging Face Dataset on every call (callers cache the result for a few minutes);
+    when that download fails, the copy from the previous successful download is used.
+    """
     ledger_path = Path(ledger_dir)
+    repo_to_try = hf_dataset_repo if hf_dataset_repo is not None else os.getenv("HF_DATASET_REPO")
+
+    if not _has_ledgers(ledger_path) and repo_to_try:
+        hf_path = Path(hf_cache_dir)
+        _download_hf_ledgers(repo_to_try, hf_path)
+        if _has_ledgers(hf_path):
+            ledger_path = hf_path
+
+    if not _has_ledgers(ledger_path):
+        return build_demo_ledgers()
+
     reconciled_path = ledger_path / "reconciled.parquet"
     predictions_path = ledger_path / "predictions.parquet"
     alerts_path = ledger_path / "alerts.parquet"
     observations_path = ledger_path / "station_target.parquet"
     quota_path = ledger_path / "quota_status.json"
-
-    has_local = reconciled_path.exists() or predictions_path.exists()
-    repo_to_try = hf_dataset_repo if hf_dataset_repo is not None else os.getenv("HF_DATASET_REPO")
-
-    if not has_local and repo_to_try:
-        if _download_hf_ledgers(repo_to_try, ledger_path):
-            has_local = reconciled_path.exists() or predictions_path.exists()
-
-    if not has_local:
-        return build_demo_ledgers()
 
     try:
         reconciled_df = (
@@ -926,7 +953,12 @@ def main() -> None:
             hf_repo = st.secrets.get("HF_DATASET_REPO")
         except Exception:
             hf_repo = None
-    data = load_ledger_data(ledger_dir, hf_dataset_repo=hf_repo)
+    @st.cache_data(ttl=LEDGER_REFRESH_SECONDS, show_spinner=False)
+    def _cached_ledgers(ledger_dir: str, hf_repo: str | None) -> dict[str, Any]:
+        # One download/parse per 10 minutes for all visitors, not one per widget click.
+        return load_ledger_data(ledger_dir, hf_dataset_repo=hf_repo or "")
+
+    data = _cached_ledgers(ledger_dir, hf_repo)
     drift_data = load_drift_artifacts(report_dir)
     reconciled_df: pd.DataFrame = data["reconciled"]
     predictions_df: pd.DataFrame = data["predictions"]
