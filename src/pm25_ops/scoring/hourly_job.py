@@ -23,11 +23,13 @@ import numpy as np
 import pandas as pd
 
 from pm25_ops.config import StationTargetConfig, load_station_targets
+from pm25_ops.features.fire import compute_fire_features
 from pm25_ops.features.pipeline import (
     build_features,
     get_feature_columns,
     interpolate_short_gaps,
 )
+from pm25_ops.ingestion.firms import FirmsClient
 from pm25_ops.ingestion.open_meteo import (
     AIR_QUALITY_VARIABLES,
     WEATHER_VARIABLES,
@@ -48,6 +50,12 @@ DEFAULT_SYNTHETIC_AS_OF_UTC: str = "2025-01-24T12:00:00Z"
 # Station history pulled each run: 168h lags + 48h issue lookback + slack.
 DEFAULT_STATION_HISTORY_DAYS: int = 10
 MAX_STATION_GAP_FILL_HOURS: int = 3
+COMPOSITION_SOURCE_COLUMNS: tuple[str, ...] = (
+    "aerosol_optical_depth",
+    "dust",
+    "nitrogen_dioxide",
+    "carbon_monoxide",
+)
 
 
 @dataclass(frozen=True)
@@ -65,6 +73,7 @@ class HourlyJobResult:
     alert_episodes: int
     target_source: str
     station_rows_upserted: int
+    fire_hotspots_upserted: int
     city_target_sources: dict[str, str]
     duckdb_path: Path
     ledger_dir: Path
@@ -348,6 +357,8 @@ def _build_city_predictions(
     as_of_utc: pd.Timestamp,
     model_dir: Path | None,
     issue_lookback_hours: int = 48,
+    hotspots: pd.DataFrame | None = None,
+    city_latlon: tuple[float, float] | None = None,
 ) -> pd.DataFrame:
     """Generate validated +6h / +24h predictions for recent issue times up to ``as_of_utc``."""
     joined = (
@@ -361,6 +372,10 @@ def _build_city_predictions(
     )
     if joined.empty:
         return pd.DataFrame()
+    if hotspots is not None and not hotspots.empty and city_latlon is not None:
+        joined = compute_fire_features(
+            joined, hotspots, latitude=city_latlon[0], longitude=city_latlon[1]
+        )
 
     cutoff_issue = as_of_utc - pd.Timedelta(hours=issue_lookback_hours)
     frames: list[pd.DataFrame] = []
@@ -430,6 +445,7 @@ def build_station_observation_frame(
     cams_lookup: pd.Series,
     as_of_utc: pd.Timestamp,
     max_gap_fill_hours: int = MAX_STATION_GAP_FILL_HOURS,
+    aq_covariates: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Contiguous hourly frame of station ``pm2_5`` (<= as_of) with ``cams_pm2_5`` alongside.
 
@@ -450,6 +466,13 @@ def build_station_observation_frame(
     lookup = cams_lookup.copy()
     lookup.index = pd.to_datetime(lookup.index, utc=True)
     frame["cams_pm2_5"] = frame["timestamp_utc"].map(lookup).astype(float)
+    if aq_covariates is not None and not aq_covariates.empty:
+        cov_cols = [c for c in COMPOSITION_SOURCE_COLUMNS if c in aq_covariates.columns]
+        cov = aq_covariates[["timestamp_utc", *cov_cols]].copy()
+        cov["timestamp_utc"] = pd.to_datetime(cov["timestamp_utc"], utc=True)
+        frame = frame.merge(
+            cov.drop_duplicates("timestamp_utc", keep="last"), on="timestamp_utc", how="left"
+        )
     return frame
 
 
@@ -501,6 +524,16 @@ def run_hourly_job(
     alert_input_frames: list[pd.DataFrame] = []
 
     with DuckDBStore(db_path) as store:
+        hotspots = pd.DataFrame()
+        total_fire_upserted = 0
+        if not synthetic_smoke:
+            # Keyless rolling 7-day FIRMS feeds: enough for 48 h issue lookback + 51 h windows.
+            with FirmsClient() as firms:
+                recent_fires = firms.fetch_recent()
+            total_fire_upserted = store.upsert_fire_hotspots(recent_fires)
+            hotspots = store.query_fire_hotspots(
+                start_utc=resolved_as_of - pd.Timedelta(days=7), end_utc=resolved_as_of
+            )
         client_cm = None if synthetic_smoke else OpenMeteoClient(pace_sec=pace_sec)
         try:
             for city_id in city_list:
@@ -560,6 +593,7 @@ def run_hourly_job(
                         city_id=city_id,
                         cams_lookup=cams_lookup,
                         as_of_utc=resolved_as_of,
+                        aq_covariates=aq_actuals,
                     )
                     if not station_obs.empty and station_obs["pm2_5"].notna().any():
                         obs_frame = station_obs
@@ -583,6 +617,8 @@ def run_hourly_job(
                     )
 
                 preds_df = _build_city_predictions(
+                    hotspots=hotspots,
+                    city_latlon=city_coords.get(city_id),
                     city_id=city_id,
                     aq_actuals=obs_frame,
                     wx_df=wx_df,
@@ -662,6 +698,7 @@ def run_hourly_job(
         alert_episodes=len(alerts_df),
         target_source=target_source,
         station_rows_upserted=total_station_upserted,
+        fire_hotspots_upserted=total_fire_upserted,
         city_target_sources=city_target_sources,
         duckdb_path=db_path,
         ledger_dir=out_ledger_dir,
@@ -794,6 +831,7 @@ def main(argv: list[str] | None = None) -> int:
                 "alert_episodes": result.alert_episodes,
                 "target_source": result.target_source,
                 "station_rows_upserted": result.station_rows_upserted,
+                "fire_hotspots_upserted": result.fire_hotspots_upserted,
                 "city_target_sources": result.city_target_sources,
                 "daily_quota_pct": result.quota_status["daily_quota_pct"],
                 "ledger_dir": str(result.ledger_dir),

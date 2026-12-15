@@ -15,6 +15,8 @@ from datetime import date, timedelta, timezone
 import numpy as np
 import pandas as pd
 
+from pm25_ops.features.fire import FIRE_FEATURE_COLUMNS
+
 logger = logging.getLogger(__name__)
 
 LAG_HOURS: tuple[int, ...] = (1, 3, 6, 12, 24, 48, 168)
@@ -27,6 +29,23 @@ CAMS_RESIDUAL_COL: str = "target_cams_residual"
 # alongside the station ``pm2_5``).
 CAMS_RAW_COL: str = "cams_pm2_5"
 INTERPOLATED_FLAG_COL: str = "pm2_5_is_interpolated"
+
+# CAMS composition at issue time t: aerosol load (AOD, dust) and combustion/traffic
+# tracers (NO2, CO). Emitted only when the source column is present.
+CAMS_COMPOSITION_SOURCES: dict[str, str] = {
+    "cams_aod_current": "aerosol_optical_depth",
+    "cams_dust_current": "dust",
+    "cams_no2_current": "nitrogen_dioxide",
+    "cams_co_current": "carbon_monoxide",
+}
+
+# Traffic-activity proxy for the target hour. No free hourly Bangkok traffic feed exists,
+# so this is a calendar proxy: Bangkok working days and local rush hours.
+TRAFFIC_PROXY_FEATURE_COLUMNS: tuple[str, ...] = (
+    "is_working_day_target",
+    "is_rush_hour_target",
+)
+RUSH_HOURS_BKK: frozenset[int] = frozenset({7, 8, 9, 16, 17, 18, 19})
 
 # Emitted only when ``cams_pm2_5`` is present (station ground-truth target).
 STATION_CAMS_FEATURE_COLUMNS: tuple[str, ...] = (
@@ -146,6 +165,9 @@ def get_feature_columns(df: pd.DataFrame, include_cams: bool = True) -> list[str
         cols.append(CAMS_COL)
     if include_cams:
         cols.extend(c for c in STATION_CAMS_FEATURE_COLUMNS if c in df.columns)
+    cols.extend(c for c in CAMS_COMPOSITION_SOURCES if c in df.columns)
+    cols.extend(c for c in TRAFFIC_PROXY_FEATURE_COLUMNS if c in df.columns)
+    cols.extend(c for c in FIRE_FEATURE_COLUMNS if c in df.columns)
     return cols
 
 
@@ -310,6 +332,14 @@ def build_features(
     work["month_bkk_sin"] = np.sin(2.0 * np.pi * month / 12.0)
     work["month_bkk_cos"] = np.cos(2.0 * np.pi * month / 12.0)
     work["is_th_holiday"] = add_thai_holiday_flag(work["target_time_utc"])
+    working = (dow < 5) & (work["is_th_holiday"] == 0)
+    work["is_working_day_target"] = working.astype("int8")
+    work["is_rush_hour_target"] = (working & hour.isin(RUSH_HOURS_BKK)).astype("int8")
+
+    # 2b. CAMS composition at issue time t (columns of the row at t: causal).
+    for feature_col, source_col in CAMS_COMPOSITION_SOURCES.items():
+        if source_col in work.columns:
+            work[feature_col] = pd.to_numeric(work[source_col], errors="coerce").astype(float)
 
     # 3. Wind u/v vector decomposition from covariates available at issue time t
     if "wind_speed_10m" in work.columns and "wind_direction_10m" in work.columns:

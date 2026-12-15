@@ -96,6 +96,37 @@ def fetch_city_station_history(
     return qc_station_rows(out, max_valid_ugm3=station_config.max_valid_ugm3)
 
 
+def attach_fire_features(store, frame: pd.DataFrame, city_id: str) -> pd.DataFrame:
+    """Add FIRMS fire / back-trajectory features from the store's hotspot table.
+
+    Hours before hotspot coverage get NaN fire features (unknown, not zero). With no
+    hotspots stored at all the frame is returned unchanged and a warning is logged.
+    """
+    from pm25_ops.features.fire import compute_fire_features
+
+    start = frame["timestamp_utc"].min() - pd.Timedelta(hours=60)
+    hotspots = store.query_fire_hotspots(start_utc=start, end_utc=frame["timestamp_utc"].max())
+    if hotspots.empty:
+        logger.warning(
+            "No FIRMS hotspots stored for %s..%s; skipping fire features. Run"
+            " `python -m pm25_ops.ingestion.firms backfill` (needs FIRMS_MAP_KEY).",
+            start,
+            frame["timestamp_utc"].max(),
+        )
+        return frame
+    city = load_cities()[city_id]
+    out = compute_fire_features(
+        frame,
+        hotspots,
+        latitude=city.latitude,
+        longitude=city.longitude,
+        coverage_start_utc=store.query_fire_hotspots()["acq_time_utc"].min(),
+    )
+    covered = int(out["fire_count_200km_24h"].notna().sum())
+    logger.info("Fire features for %s: %d of %d hours inside hotspot coverage.", city_id, covered, len(out))
+    return out
+
+
 def export_training_dataset(
     store,
     city_id: str,
@@ -117,6 +148,7 @@ def export_training_dataset(
             f"No {target_source} training rows for {city_id}. Run the Open-Meteo backfill"
             " and `stations backfill` first."
         )
+    frame = attach_fire_features(store, frame, city_id)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{city_id}.parquet"

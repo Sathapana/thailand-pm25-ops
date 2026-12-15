@@ -55,12 +55,13 @@ assert math.isclose(open_meteo_weighted_calls(2, 4, 7), 2.0)
 # 2. Steady-State Hourly Polling (2 Cities: Bangkok & Chiang Mai; 5-City Scale)
 # ---------------------------------------------------------------------------
 # Hourly pipeline fetches two Open-Meteo endpoints per cycle:
-#   (a) Air Quality API: 7 hourly vars (pm2_5, pm10, carbon_monoxide, nitrogen_dioxide,
-#       ozone, us_aqi, european_aqi), window = past_days=2 + forecast_days=2 (4 days <= 14).
+#   (a) Air Quality API: 9 hourly vars (pm2_5, pm10, carbon_monoxide, nitrogen_dioxide,
+#       ozone, us_aqi, european_aqi, aerosol_optical_depth, dust),
+#       window = past_days=2 + forecast_days=2 (4 days <= 14).
 #   (b) Weather Forecast API: 7 hourly vars (temperature_2m, relative_humidity_2m,
 #       precipitation, wind_speed_10m, wind_direction_10m, boundary_layer_height,
 #       surface_pressure), window = past_days=2 + forecast_days=2 (4 days <= 14).
-AQ_HOURLY_VARS = 7
+AQ_HOURLY_VARS = 9  # 7 pollutant/AQI vars + aerosol_optical_depth + dust (still <= 10)
 WX_HOURLY_VARS = 7
 LIVE_WINDOW_DAYS = 4  # 2 past days + 2 forecast days (covers +6h/+24h horizons + recent actuals)
 POLLS_PER_DAY = 24
