@@ -1,0 +1,84 @@
+services:
+  mlflow:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    container_name: pm25-mlflow
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --backend-store-uri
+      - sqlite:////app/mlruns/mlflow.db
+      - --default-artifact-root
+      - /app/mlartifacts
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_runs:/app/mlruns
+      - mlflow_artifacts:/app/mlartifacts
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    container_name: pm25-api
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      PM25_CONFIG_DIR: /app/configs
+      PM25_DATA_DIR: /app/data
+      PM25_DUCKDB_PATH: /app/data/pm25_ops.duckdb
+      PM25_MODEL_DIR: /app/artifacts/models
+    ports:
+      - "8000:8000"
+    depends_on:
+      - mlflow
+    volumes:
+      - ../configs:/app/configs:ro
+      - ../data:/app/data
+      - ../artifacts:/app/artifacts
+      - mlflow_runs:/app/mlruns:ro
+      - mlflow_artifacts:/app/mlartifacts:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  streamlit:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.space
+    container_name: pm25-streamlit
+    command:
+      - streamlit
+      - run
+      - app/dashboard.py
+      - --server.port=8501
+      - --server.address=0.0.0.0
+      - --server.headless=true
+    environment:
+      PM25_CONFIG_DIR: /home/user/app/configs
+      PM25_LEDGER_DIR: /home/user/app/data/ledgers
+    ports:
+      - "8501:8501"
+    depends_on:
+      - api
+    volumes:
+      - ../configs:/home/user/app/configs:ro
+      - ../data:/home/user/app/data:ro
+    restart: unless-stopped
+
+volumes:
+  mlflow_runs:
+  mlflow_artifacts:

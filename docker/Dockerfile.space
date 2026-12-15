@@ -1,0 +1,31 @@
+# Zero-CC Hugging Face Spaces Docker SDK image for the Streamlit PM2.5 Dashboard
+# Uses non-root uid=1000 user and port 7860 as required by Hugging Face Spaces.
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HOME=/home/user \
+    PATH=/home/user/.local/bin:$PATH \
+    PM25_CONFIG_DIR=/home/user/app/configs \
+    PM25_LEDGER_DIR=/home/user/app/data/ledgers
+
+# libgomp1 is required at runtime by LightGBM on slim Debian images
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 1000 user
+
+USER user
+WORKDIR /home/user/app
+
+COPY --chown=user:user pyproject.toml README.md ./
+COPY --chown=user:user src ./src
+COPY --chown=user:user configs ./configs
+COPY --chown=user:user app ./app
+
+RUN pip install --no-cache-dir --user ".[dashboard]"
+
+EXPOSE 7860
+
+CMD ["streamlit", "run", "app/dashboard.py", "--server.port=7860", "--server.address=0.0.0.0", "--server.headless=true"]

@@ -1,0 +1,41 @@
+# Opt-in LOCAL-ONLY observability stack for Prometheus + Grafana.
+# License boundary:
+#   - Prometheus: Apache-2.0 (permissive OSI)
+#   - Grafana:    AGPL-3.0-only (strictly local-only opt-in; excluded from public HF Spaces
+#                 deployment to preserve the 100% permissive OSI public core stack).
+#
+# Usage:
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.observability.yml up -d
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: pm25-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana-oss:11.2.2
+    container_name: pm25-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    volumes:
+      - grafana_data:/var/lib/grafana
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:
+  grafana_data:

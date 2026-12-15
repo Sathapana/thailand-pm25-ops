@@ -1,0 +1,89 @@
+name: Hourly Live PM2.5 Scoring & Reconciliation
+
+on:
+  schedule:
+    - cron: "15 * * * *"
+  workflow_dispatch:
+    inputs:
+      synthetic_smoke:
+        description: "Run offline synthetic smoke mode instead of live Open-Meteo APIs"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+concurrency:
+  group: hourly-pm25-scoring
+  cancel-in-progress: false
+
+jobs:
+  hourly-score:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install pm25_ops package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Run hourly scoring and delayed-actual reconciliation
+        env:
+          SYNTHETIC_SMOKE: ${{ github.event.inputs.synthetic_smoke || 'false' }}
+        run: |
+          if [ "$SYNTHETIC_SMOKE" = "true" ]; then
+            python -m pm25_ops.scoring.hourly_job \
+              --cities bangkok chiang_mai \
+              --horizons 6 24 \
+              --duckdb-path data/pm25_ops.duckdb \
+              --ledger-dir data/ledgers \
+              --synthetic-smoke
+          else
+            python -m pm25_ops.scoring.hourly_job \
+              --cities bangkok chiang_mai \
+              --horizons 6 24 \
+              --duckdb-path data/pm25_ops.duckdb \
+              --ledger-dir data/ledgers
+          fi
+
+      - name: Upload Parquet ledgers and quota status artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pm25-ledgers-${{ github.run_id }}
+          path: data/ledgers/
+          retention-days: 14
+
+      - name: Optional push of Parquet ledgers to Hugging Face Dataset repo
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_DATASET_REPO" ]; then
+            echo "HF_TOKEN or HF_DATASET_REPO not configured; skipping Hugging Face Dataset sync."
+            exit 0
+          fi
+          pip install --quiet huggingface_hub
+          python - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.upload_folder(
+              folder_path="data/ledgers",
+              path_in_repo="ledgers",
+              repo_id=os.environ["HF_DATASET_REPO"],
+              repo_type="dataset",
+              commit_message="Hourly PM2.5 Parquet ledger sync",
+          )
+          print(f"Uploaded data/ledgers to HF Dataset {os.environ['HF_DATASET_REPO']}")
+          PY

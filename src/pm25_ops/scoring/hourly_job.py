@@ -1,0 +1,662 @@
+"""Automated hourly live scoring, delayed-actual reconciliation, alert evaluation,
+and ephemeral-safe Parquet ledger export CLI.
+
+CLI usage:
+    python -m pm25_ops.scoring.hourly_job --cities bangkok chiang_mai
+    python -m pm25_ops.scoring.hourly_job --cities bangkok chiang_mai --synthetic-smoke
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import pickle
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from pm25_ops.features.pipeline import build_features, get_feature_columns
+from pm25_ops.ingestion.open_meteo import (
+    AIR_QUALITY_VARIABLES,
+    WEATHER_VARIABLES,
+    OpenMeteoClient,
+    load_city_coordinates,
+)
+from pm25_ops.ingestion.schemas import AirQualitySchema, PredictionSchema, WeatherSchema
+from pm25_ops.monitoring.alerts import AlertEngine
+from pm25_ops.storage.duckdb_store import DuckDBStore
+
+logger = logging.getLogger(__name__)
+
+OPEN_METEO_DAILY_CAP: int = 10_000
+OPEN_METEO_MONTHLY_CAP: int = 310_000
+BUDGET_GATE_PCT: float = 20.0
+DEFAULT_SYNTHETIC_AS_OF_UTC: str = "2025-01-24T12:00:00Z"
+
+
+@dataclass(frozen=True)
+class HourlyJobResult:
+    """Summary of an hourly scoring and reconciliation run."""
+
+    as_of_utc: pd.Timestamp
+    cities: tuple[str, ...]
+    horizons: tuple[int, ...]
+    mode: str
+    aq_rows_upserted: int
+    weather_rows_upserted: int
+    predictions_upserted: int
+    reconciled_rows: int
+    alert_episodes: int
+    duckdb_path: Path
+    ledger_dir: Path
+    quota_status: dict[str, Any]
+
+
+def _parse_utc_timestamp(value: datetime | str | pd.Timestamp | None) -> pd.Timestamp:
+    if value is None:
+        now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+        return pd.Timestamp(now)
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    else:
+        ts = ts.tz_convert("UTC")
+    return ts.floor("h")
+
+
+def _city_seed(city_id: str, base_seed: int = 42) -> int:
+    digest = hashlib.sha256(f"{base_seed}:{city_id}".encode()).digest()
+    return int.from_bytes(digest[:4], "little")
+
+
+def compute_quota_status(
+    *,
+    cities: Sequence[str],
+    mode: str,
+    as_of_utc: pd.Timestamp,
+    weighted_calls_this_run: float,
+    past_days: int = 2,
+    forecast_days: int = 2,
+) -> dict[str, Any]:
+    """Compute Open-Meteo weighted API quota metrics matching research/quota_check.py."""
+    n_cities = len(cities)
+    window_days = past_days + forecast_days
+    day_factor = max(1.0, window_days / 14.0)
+    var_factor_aq = max(1.0, len(AIR_QUALITY_VARIABLES) / 10.0)
+    var_factor_wx = max(1.0, len(WEATHER_VARIABLES) / 10.0)
+    calls_per_city_per_hour = day_factor * (var_factor_aq + var_factor_wx)
+    estimated_hourly_calls = round(n_cities * calls_per_city_per_hour, 4)
+    estimated_daily_calls = round(estimated_hourly_calls * 24.0, 4)
+    estimated_monthly_calls = round(estimated_daily_calls * 31.0, 4)
+    daily_quota_pct = round((estimated_daily_calls / OPEN_METEO_DAILY_CAP) * 100.0, 4)
+    monthly_quota_pct = round((estimated_monthly_calls / OPEN_METEO_MONTHLY_CAP) * 100.0, 4)
+
+    return {
+        "updated_at_utc": as_of_utc.isoformat(),
+        "mode": mode,
+        "cities": list(cities),
+        "n_cities": n_cities,
+        "endpoints_per_city": 2,
+        "window_days": window_days,
+        "weighted_calls_this_run": round(float(weighted_calls_this_run), 4),
+        "estimated_hourly_weighted_calls": estimated_hourly_calls,
+        "estimated_daily_weighted_calls": estimated_daily_calls,
+        "estimated_monthly_weighted_calls": estimated_monthly_calls,
+        "daily_cap": OPEN_METEO_DAILY_CAP,
+        "monthly_cap": OPEN_METEO_MONTHLY_CAP,
+        "daily_quota_pct": daily_quota_pct,
+        "monthly_quota_pct": monthly_quota_pct,
+        "budget_gate_pct": BUDGET_GATE_PCT,
+        "within_budget_gate": daily_quota_pct < BUDGET_GATE_PCT,
+    }
+
+
+def generate_synthetic_live_window(
+    city_id: str,
+    *,
+    as_of_utc: pd.Timestamp,
+    past_hours: int = 72,
+    forecast_hours: int = 24,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Generate deterministic offline AQ, weather, and CAMS series for smoke testing.
+
+    Returns ``(aq_df, weather_df, cams_df)`` all validated against Pandera schemas.
+    Includes a sustained haze episode (for alert evaluation) and a single-hour
+    CAMS ``00:00 UTC`` boundary spike (for hysteresis suppression verification).
+    """
+    rng = np.random.default_rng(_city_seed(city_id, seed))
+    start_ts = as_of_utc - pd.Timedelta(hours=past_hours)
+    total_hours = past_hours + forecast_hours + 1
+    timestamps = pd.date_range(start=start_ts, periods=total_hours, freq="h", tz="UTC")
+    hours_bkk = ((timestamps.hour + 7) % 24).to_numpy(dtype=float)
+    idx = np.arange(total_hours, dtype=float)
+
+    # City-specific baseline meteorology & haze profile
+    is_northern = city_id.lower() in {"chiang_mai", "khon_kaen"}
+    base_pm = 42.0 if is_northern else 30.0
+    episode_boost = 38.0 if is_northern else 24.0
+
+    blh = np.clip(
+        620.0 + 420.0 * np.sin(2.0 * np.pi * (hours_bkk - 8) / 24.0) + rng.normal(0, 55, total_hours),
+        140.0,
+        2100.0,
+    )
+    wind_speed = np.clip(
+        2.2 + 1.4 * np.cos(2.0 * np.pi * idx / 48.0) + rng.normal(0, 0.4, total_hours),
+        0.3,
+        11.0,
+    )
+    wind_dir = np.mod(110.0 + 30.0 * np.sin(2.0 * np.pi * idx / 24.0) + rng.normal(0, 15, total_hours), 360.0)
+    temp = np.clip(
+        (25.5 if is_northern else 29.0)
+        + 4.5 * np.sin(2.0 * np.pi * (hours_bkk - 9) / 24.0)
+        + rng.normal(0, 0.7, total_hours),
+        12.0,
+        42.0,
+    )
+    rh = np.clip(
+        68.0 - 15.0 * np.sin(2.0 * np.pi * (hours_bkk - 9) / 24.0) + rng.normal(0, 3.0, total_hours),
+        22.0,
+        98.0,
+    )
+    precip = np.where(rng.random(total_hours) < 0.06, rng.exponential(1.8, total_hours), 0.0)
+    pressure = np.clip(1013.0 + rng.normal(0, 1.5, total_hours), 995.0, 1028.0)
+
+    # Sustained dry-season inversion episode in the middle of the past window
+    episode_mask = (idx >= past_hours - 26) & (idx <= past_hours - 16)
+    pm25_signal = (
+        base_pm
+        + 10.0 * np.cos(2.0 * np.pi * (hours_bkk - 6) / 24.0)
+        + 0.018 * (900.0 - blh)
+        - 2.2 * wind_speed
+        - 3.0 * np.minimum(precip, 5.0)
+        + np.where(episode_mask, episode_boost, 0.0)
+        + rng.normal(0, 2.2, total_hours)
+    )
+    pm25 = np.clip(pm25_signal, 6.0, 180.0)
+
+    # Inject a single-hour CAMS 00:00 UTC boundary spike during an otherwise clean period
+    # (near the start of the window) to exercise boundary-spike suppression.
+    boundary_candidates = np.flatnonzero(
+        (timestamps.hour == 0) & (idx >= 2) & (idx <= 14)
+    )
+    if boundary_candidates.size > 0:
+        b_idx = int(boundary_candidates[0])
+        pm25[b_idx - 1] = 22.0
+        pm25[b_idx] = 46.5
+        pm25[b_idx + 1] = 23.0
+
+    # CAMS forecast: slightly smoother/biased version of actual PM2.5
+    cams_pm25 = np.clip(
+        0.88 * pm25 + 4.5 + rng.normal(0, 3.5, total_hours),
+        4.0,
+        180.0,
+    )
+
+    aq_df = pd.DataFrame(
+        {
+            "city_id": city_id,
+            "source": "open_meteo_aq",
+            "timestamp_utc": timestamps,
+            "pm2_5": pm25,
+            "pm10": np.clip(pm25 * 1.45 + rng.normal(0, 2.0, total_hours), 8.0, 260.0),
+            "carbon_monoxide": np.clip(280.0 + pm25 * 6.5 + rng.normal(0, 18, total_hours), 80.0, 2500.0),
+            "nitrogen_dioxide": np.clip(10.0 + pm25 * 0.45 + rng.normal(0, 2.0, total_hours), 1.0, 160.0),
+            "ozone": np.clip(45.0 + 18.0 * np.sin(2.0 * np.pi * (hours_bkk - 10) / 24.0), 5.0, 180.0),
+            "us_aqi": np.clip(pm25 * 2.4, 5.0, 350.0),
+            "european_aqi": np.clip(pm25 * 1.9, 5.0, 300.0),
+        }
+    )
+
+    wx_df = pd.DataFrame(
+        {
+            "city_id": city_id,
+            "source": "open_meteo_forecast",
+            "timestamp_utc": timestamps,
+            "temperature_2m": temp,
+            "relative_humidity_2m": rh,
+            "precipitation": precip,
+            "wind_speed_10m": wind_speed,
+            "wind_direction_10m": wind_dir,
+            "boundary_layer_height": blh,
+            "surface_pressure": pressure,
+        }
+    )
+
+    cams_df = pd.DataFrame(
+        {
+            "city_id": city_id,
+            "timestamp_utc": timestamps,
+            "cams_pm2_5_forecast": cams_pm25,
+        }
+    )
+
+    aq_df = AirQualitySchema.validate(aq_df)
+    wx_df = WeatherSchema.validate(wx_df)
+    return aq_df, wx_df, cams_df
+
+
+def _try_load_model_artifact(
+    model_dir: Path | None,
+    *,
+    city_id: str,
+    horizon_h: int,
+) -> tuple[Any | None, str | None]:
+    """Attempt to load a serialized model artifact for ``(city_id, horizon_h)``."""
+    if model_dir is None or not model_dir.exists():
+        return None, None
+
+    candidates = [
+        model_dir / f"{city_id}_h{horizon_h}.pkl",
+        model_dir / f"lgbm_{city_id}_h{horizon_h}.pkl",
+        model_dir / f"global_lgbm_h{horizon_h}.pkl",
+    ]
+    for path in candidates:
+        if path.exists():
+            try:
+                with path.open("rb") as fh:
+                    artifact = pickle.load(fh)
+                return artifact, path.stem
+            except Exception as exc:  # pragma: no cover
+                logger.warning("Failed to load model artifact %s: %s", path, exc)
+    return None, None
+
+
+def _predict_with_artifact_or_fallback(
+    feat_df: pd.DataFrame,
+    *,
+    city_id: str,
+    horizon_h: int,
+    model_dir: Path | None = None,
+) -> tuple[pd.Series, str]:
+    """Predict PM2.5 using a trained model artifact if available, else CAMS/persistence fallback."""
+    artifact, artifact_name = _try_load_model_artifact(
+        model_dir, city_id=city_id, horizon_h=horizon_h
+    )
+    if artifact is not None and artifact_name is not None:
+        try:
+            model = artifact["model"] if isinstance(artifact, dict) and "model" in artifact else artifact
+            feature_cols = (
+                artifact.get("feature_columns")
+                if isinstance(artifact, dict)
+                else None
+            ) or get_feature_columns(feat_df, include_cams=True)
+            x_mat = feat_df.reindex(columns=feature_cols).astype(float).ffill().bfill().fillna(0.0)
+            raw_pred = np.asarray(model.predict(x_mat), dtype=float)
+            if isinstance(artifact, dict) and artifact.get("target_mode") == "cams_residual":
+                cams_vals = feat_df["cams_pm2_5_forecast"].fillna(feat_df["pm2_5_current"]).to_numpy(dtype=float)
+                raw_pred = cams_vals + raw_pred
+            return pd.Series(np.clip(raw_pred, 0.0, None), index=feat_df.index), artifact_name
+        except Exception as exc:  # pragma: no cover
+            logger.warning(
+                "Model artifact %s failed during inference (%s); falling back to CAMS/persistence.",
+                artifact_name,
+                exc,
+            )
+
+    # Deterministic CAMS + persistence fallback (horizon-aware weighting, zero negative outputs)
+    current = feat_df["pm2_5_current"].astype(float)
+    cams = feat_df["cams_pm2_5_forecast"].astype(float) if "cams_pm2_5_forecast" in feat_df.columns else pd.Series(np.nan, index=feat_df.index)
+    roll_24 = feat_df["pm2_5_roll_mean_24h"].astype(float) if "pm2_5_roll_mean_24h" in feat_df.columns else current
+
+    if horizon_h <= 6:
+        # Short horizon: blend current observation, CAMS physics forecast, and diurnal anchor
+        blended = np.where(
+            cams.notna(),
+            0.55 * cams + 0.35 * current + 0.10 * roll_24,
+            0.80 * current + 0.20 * roll_24,
+        )
+    else:
+        # 24h horizon: lean more on CAMS physics forecast + 24h diurnal baseline
+        blended = np.where(
+            cams.notna(),
+            0.70 * cams + 0.15 * current + 0.15 * roll_24,
+            0.50 * current + 0.50 * roll_24,
+        )
+
+    preds = pd.Series(np.clip(blended, 0.0, None), index=feat_df.index, dtype=float)
+    return preds, "cams_persistence_fallback"
+
+
+def _build_city_predictions(
+    *,
+    city_id: str,
+    aq_actuals: pd.DataFrame,
+    wx_df: pd.DataFrame,
+    cams_lookup: pd.Series,
+    horizons: Sequence[int],
+    as_of_utc: pd.Timestamp,
+    model_dir: Path | None,
+    issue_lookback_hours: int = 48,
+) -> pd.DataFrame:
+    """Generate validated +6h / +24h predictions for recent issue times up to ``as_of_utc``."""
+    joined = (
+        aq_actuals.merge(
+            wx_df[["timestamp_utc", *WEATHER_VARIABLES]],
+            on="timestamp_utc",
+            how="left",
+        )
+        .sort_values("timestamp_utc")
+        .reset_index(drop=True)
+    )
+    if joined.empty:
+        return pd.DataFrame()
+
+    cutoff_issue = as_of_utc - pd.Timedelta(hours=issue_lookback_hours)
+    frames: list[pd.DataFrame] = []
+
+    for horizon_h in horizons:
+        feats = build_features(joined, horizon_h=int(horizon_h), include_target=False)
+        if feats.empty:
+            continue
+        feats = feats[
+            (feats["forecast_issue_time_utc"] >= cutoff_issue)
+            & (feats["forecast_issue_time_utc"] <= as_of_utc)
+        ].copy()
+        if feats.empty:
+            continue
+
+        feats["cams_pm2_5_forecast"] = feats["target_time_utc"].map(cams_lookup).astype(float)
+        y_pred, model_name = _predict_with_artifact_or_fallback(
+            feats,
+            city_id=city_id,
+            horizon_h=int(horizon_h),
+            model_dir=model_dir,
+        )
+
+        # Simple deterministic 80% uncertainty envelope (+/- max(3.0, 15% of pred))
+        spread = np.maximum(3.0, 0.15 * y_pred.to_numpy(dtype=float))
+        pred_frame = pd.DataFrame(
+            {
+                "city_id": feats["city_id"].astype(str),
+                "forecast_issue_time_utc": pd.to_datetime(feats["forecast_issue_time_utc"], utc=True),
+                "target_time_utc": pd.to_datetime(feats["target_time_utc"], utc=True),
+                "horizon_h": int(horizon_h),
+                "model_name": model_name,
+                "y_pred": y_pred.to_numpy(dtype=float),
+                "cams_pm2_5_forecast": feats["cams_pm2_5_forecast"].to_numpy(dtype=float),
+                "y_pred_lower": np.clip(y_pred.to_numpy(dtype=float) - spread, 0.0, None),
+                "y_pred_upper": np.clip(y_pred.to_numpy(dtype=float) + spread, 0.0, None),
+            }
+        )
+        frames.append(pred_frame)
+
+    if not frames:
+        return pd.DataFrame()
+
+    combined = pd.concat(frames, ignore_index=True)
+    return PredictionSchema.validate(combined)
+
+
+def run_hourly_job(
+    *,
+    cities: Sequence[str] = ("bangkok", "chiang_mai"),
+    horizons: Sequence[int] = (6, 24),
+    duckdb_path: str | Path = "data/pm25_ops.duckdb",
+    ledger_dir: str | Path = "data/ledgers",
+    model_dir: str | Path | None = "artifacts/models",
+    config_path: str | Path | None = "configs/cities.yaml",
+    synthetic_smoke: bool = False,
+    as_of_utc: datetime | str | pd.Timestamp | None = None,
+    pace_sec: float = 1.0,
+) -> HourlyJobResult:
+    """Execute the end-to-end hourly scoring, reconciliation, alert, and Parquet ledger job."""
+    city_list = tuple(str(c).strip().lower() for c in cities)
+    horizon_list = tuple(int(h) for h in horizons)
+    if not city_list:
+        raise ValueError("At least one city must be specified.")
+    if not horizon_list:
+        raise ValueError("At least one horizon must be specified.")
+
+    resolved_as_of = _parse_utc_timestamp(
+        as_of_utc if as_of_utc is not None else (DEFAULT_SYNTHETIC_AS_OF_UTC if synthetic_smoke else None)
+    )
+    db_path = Path(duckdb_path)
+    out_ledger_dir = Path(ledger_dir)
+    out_ledger_dir.mkdir(parents=True, exist_ok=True)
+    resolved_model_dir = Path(model_dir) if model_dir is not None else None
+
+    city_coords = load_city_coordinates(config_path)
+    mode = "synthetic_smoke" if synthetic_smoke else "live"
+
+    total_aq_upserted = 0
+    total_wx_upserted = 0
+    total_preds_upserted = 0
+    weighted_calls_used = 0.0
+    alert_input_frames: list[pd.DataFrame] = []
+
+    with DuckDBStore(db_path) as store:
+        client_cm = None if synthetic_smoke else OpenMeteoClient(pace_sec=pace_sec)
+        try:
+            for city_id in city_list:
+                if synthetic_smoke:
+                    aq_full, wx_df, cams_df = generate_synthetic_live_window(
+                        city_id,
+                        as_of_utc=resolved_as_of,
+                    )
+                    cams_lookup = cams_df.set_index("timestamp_utc")["cams_pm2_5_forecast"]
+                else:
+                    if city_id not in city_coords:
+                        raise ValueError(
+                            f"Unknown city '{city_id}'. Available: {sorted(city_coords)}."
+                        )
+                    lat, lon = city_coords[city_id]
+                    assert client_cm is not None
+                    aq_full, wx_df = client_cm.fetch_live_window(
+                        city_id=city_id,
+                        lat=lat,
+                        lon=lon,
+                        past_days=2,
+                        forecast_days=2,
+                        validate=True,
+                    )
+                    # 4-day window (<= 14) and 7 vars (<= 10) -> 1.0 weighted call per endpoint
+                    weighted_calls_used += 2.0
+                    cams_lookup = aq_full.set_index("timestamp_utc")["pm2_5"]
+
+                aq_actuals = aq_full[aq_full["timestamp_utc"] <= resolved_as_of].copy()
+                if not aq_actuals.empty:
+                    total_aq_upserted += store.upsert_air_quality(
+                        aq_actuals, default_source="open_meteo_aq", validate=True
+                    )
+                    alert_input_frames.append(
+                        aq_actuals[["city_id", "timestamp_utc", "pm2_5"]].copy()
+                    )
+
+                if not wx_df.empty:
+                    total_wx_upserted += store.upsert_weather(
+                        wx_df, default_source="open_meteo_forecast", validate=True
+                    )
+
+                preds_df = _build_city_predictions(
+                    city_id=city_id,
+                    aq_actuals=aq_actuals,
+                    wx_df=wx_df,
+                    cams_lookup=cams_lookup,
+                    horizons=horizon_list,
+                    as_of_utc=resolved_as_of,
+                    model_dir=resolved_model_dir,
+                )
+                if not preds_df.empty:
+                    total_preds_upserted += store.upsert_predictions(preds_df, validate=True)
+        finally:
+            if client_cm is not None:
+                client_cm.close()
+
+        # Query full ledgers from DuckDB and reconcile delayed realized actuals
+        all_predictions_df = store.query_predictions()
+        reconciled_df = store.reconcile_predictions_with_actuals(
+            aq_source="open_meteo_aq",
+            as_of_utc=resolved_as_of,
+        )
+
+        # Evaluate alert episodes across recent realized observations
+        alert_engine = AlertEngine()
+        if alert_input_frames:
+            combined_aq = pd.concat(alert_input_frames, ignore_index=True)
+            alerts_df = alert_engine.evaluate(
+                combined_aq,
+                timestamp_col="timestamp_utc",
+                value_col="pm2_5",
+                city_col="city_id",
+                as_of_utc=resolved_as_of,
+            )
+        else:
+            alerts_df = alert_engine.evaluate(pd.DataFrame())
+
+        # Export flat Parquet ledgers for direct Hugging Face Spaces hydration
+        all_predictions_df.to_parquet(out_ledger_dir / "predictions.parquet", index=False)
+        reconciled_df.to_parquet(out_ledger_dir / "reconciled.parquet", index=False)
+        alerts_df.to_parquet(out_ledger_dir / "alerts.parquet", index=False)
+
+        # Export Hive-partitioned Parquet snapshots alongside flat ledgers
+        partitioned_dir = out_ledger_dir / "partitioned"
+        if not all_predictions_df.empty:
+            store.export_partitioned_parquet("predictions_hourly", partitioned_dir)
+        if total_aq_upserted > 0:
+            store.export_partitioned_parquet("air_quality_hourly", partitioned_dir)
+
+    quota_status = compute_quota_status(
+        cities=city_list,
+        mode=mode,
+        as_of_utc=resolved_as_of,
+        weighted_calls_this_run=weighted_calls_used,
+    )
+    (out_ledger_dir / "quota_status.json").write_text(
+        json.dumps(quota_status, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    result = HourlyJobResult(
+        as_of_utc=resolved_as_of,
+        cities=city_list,
+        horizons=horizon_list,
+        mode=mode,
+        aq_rows_upserted=total_aq_upserted,
+        weather_rows_upserted=total_wx_upserted,
+        predictions_upserted=total_preds_upserted,
+        reconciled_rows=len(reconciled_df),
+        alert_episodes=len(alerts_df),
+        duckdb_path=db_path,
+        ledger_dir=out_ledger_dir,
+        quota_status=quota_status,
+    )
+    logger.info(
+        "Hourly job (%s) complete as_of=%s | cities=%s | aq=%d wx=%d preds=%d reconciled=%d alerts=%d | daily_quota=%.2f%%",
+        result.mode,
+        result.as_of_utc.isoformat(),
+        ",".join(result.cities),
+        result.aq_rows_upserted,
+        result.weather_rows_upserted,
+        result.predictions_upserted,
+        result.reconciled_rows,
+        result.alert_episodes,
+        result.quota_status["daily_quota_pct"],
+    )
+    return result
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m pm25_ops.scoring.hourly_job",
+        description="Automated hourly PM2.5 live scoring, reconciliation, and Parquet ledger export.",
+    )
+    parser.add_argument(
+        "--cities",
+        nargs="+",
+        default=["bangkok", "chiang_mai"],
+        help="List of city IDs to score (default: bangkok chiang_mai).",
+    )
+    parser.add_argument(
+        "--horizons",
+        nargs="+",
+        type=int,
+        default=[6, 24],
+        help="Forecast horizons in hours (default: 6 24).",
+    )
+    parser.add_argument(
+        "--duckdb-path",
+        default="data/pm25_ops.duckdb",
+        help="Path to DuckDB database file (default: data/pm25_ops.duckdb).",
+    )
+    parser.add_argument(
+        "--ledger-dir",
+        default="data/ledgers",
+        help="Output directory for Parquet ledgers and quota_status.json (default: data/ledgers).",
+    )
+    parser.add_argument(
+        "--model-dir",
+        default="artifacts/models",
+        help="Optional directory containing serialized model artifacts.",
+    )
+    parser.add_argument(
+        "--config",
+        default="configs/cities.yaml",
+        help="Path to cities YAML config (default: configs/cities.yaml).",
+    )
+    parser.add_argument(
+        "--as-of-utc",
+        default=None,
+        help="Optional ISO-8601 UTC reference timestamp (defaults to current UTC hour, or fixed date in --synthetic-smoke).",
+    )
+    parser.add_argument(
+        "--pace-sec",
+        type=float,
+        default=1.0,
+        help="Minimum seconds between Open-Meteo HTTP requests in live mode (default: 1.0).",
+    )
+    parser.add_argument(
+        "--synthetic-smoke",
+        action="store_true",
+        help="Run end-to-end offline using deterministic synthetic multi-city data.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    args = _build_arg_parser().parse_args(argv)
+    result = run_hourly_job(
+        cities=args.cities,
+        horizons=args.horizons,
+        duckdb_path=args.duckdb_path,
+        ledger_dir=args.ledger_dir,
+        model_dir=args.model_dir,
+        config_path=args.config,
+        synthetic_smoke=args.synthetic_smoke,
+        as_of_utc=args.as_of_utc,
+        pace_sec=args.pace_sec,
+    )
+    print(
+        json.dumps(
+            {
+                "mode": result.mode,
+                "as_of_utc": result.as_of_utc.isoformat(),
+                "cities": list(result.cities),
+                "horizons": list(result.horizons),
+                "aq_rows_upserted": result.aq_rows_upserted,
+                "weather_rows_upserted": result.weather_rows_upserted,
+                "predictions_upserted": result.predictions_upserted,
+                "reconciled_rows": result.reconciled_rows,
+                "alert_episodes": result.alert_episodes,
+                "daily_quota_pct": result.quota_status["daily_quota_pct"],
+                "ledger_dir": str(result.ledger_dir),
+            }
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
