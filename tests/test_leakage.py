@@ -13,6 +13,7 @@ from pm25_ops.features.pipeline import (
     build_features,
     compute_wind_uv,
     get_feature_columns,
+    interpolate_short_gaps,
 )
 from pm25_ops.modeling.train import (
     expanding_window_splits,
@@ -123,3 +124,71 @@ def test_wind_uv_and_thai_holiday_flag_offline() -> None:
     assert flags[0] == 1
     assert flags[1] == 1
     assert flags[2] == 0
+
+
+def test_interpolate_short_gaps_is_strictly_causal_forward_fill() -> None:
+    """Gap-filling must use causal forward-fill so future values never leak backward."""
+    s1 = pd.Series([10.0, np.nan, np.nan, 100.0, np.nan, np.nan, np.nan, np.nan, 200.0])
+    s2 = s1.copy()
+    s2.iloc[3] = 9999.0  # mutate value immediately after 2h gap
+    s2.iloc[8] = 8888.0  # mutate value after 4h gap
+
+    f1 = interpolate_short_gaps(s1, max_gap_hours=3)
+    f2 = interpolate_short_gaps(s2, max_gap_hours=3)
+
+    # First 2h gap filled causally from index 0 (10.0), unaffected by index 3
+    assert f1.iloc[1] == pytest.approx(10.0)
+    assert f1.iloc[2] == pytest.approx(10.0)
+    assert f2.iloc[1] == pytest.approx(10.0)
+    assert f2.iloc[2] == pytest.approx(10.0)
+    # 4h gap: first 3 hours filled causally from index 3, 4th hour stays NaN
+    assert f1.iloc[4:7].tolist() == [100.0, 100.0, 100.0]
+    assert np.isnan(f1.iloc[7])
+
+
+def test_build_features_reindexes_hourly_gaps_so_shifts_equal_true_hours() -> None:
+    """Missing timestamp rows must not compress .shift(k) across hour gaps."""
+    df = generate_synthetic_bangkok_data(n_hours=48, seed=13)
+    # Drop hours 10..14 (a 5-hour gap in the timestamp index)
+    gapped = df.drop(index=range(10, 15)).reset_index(drop=True)
+    feat = build_features(gapped, horizon_h=6, include_target=True)
+
+    # Original row count is preserved
+    assert len(feat) == len(gapped)
+
+    row_15 = feat.loc[feat["forecast_issue_time_utc"] == df.loc[15, "timestamp_utc"]].iloc[0]
+    # 1h lag at hour 15 must be NaN (hour 14 is missing), NOT hour 9!
+    assert np.isnan(row_15["pm2_5_lag_1h"])
+    assert np.isnan(row_15["pm2_5_lag_3h"])
+    # 6h lag at hour 15 MUST be hour 9 (true 6-hour offset)
+    assert row_15["pm2_5_lag_6h"] == pytest.approx(df.loc[9, "pm2_5"])
+
+    # Target at hour 9 (9 + 6 = 15) must equal hour 15; target at hour 8 (8 + 6 = 14) must be NaN
+    row_9 = feat.loc[feat["forecast_issue_time_utc"] == df.loc[9, "timestamp_utc"]].iloc[0]
+    row_8 = feat.loc[feat["forecast_issue_time_utc"] == df.loc[8, "timestamp_utc"]].iloc[0]
+    assert row_9[TARGET_COL] == pytest.approx(df.loc[15, "pm2_5"])
+    assert np.isnan(row_8[TARGET_COL])
+
+
+def test_seasonal_month_features_gated_on_short_histories() -> None:
+    """Short histories (< 300 days) zero out month_bkk_sin/cos to avoid seasonal extrapolation."""
+    short_df = generate_synthetic_bangkok_data(n_hours=24 * 60, seed=3)
+    short_feat = build_features(short_df, horizon_h=6, include_target=False)
+    cols = get_feature_columns(short_feat)
+    assert "month_bkk_sin" in cols
+    assert "month_bkk_cos" in cols
+    assert (short_feat["month_bkk_sin"] == 0.0).all()
+    assert (short_feat["month_bkk_cos"] == 0.0).all()
+
+    # Long history (>= 300 days) enables cyclical month encoding
+    long_ts = pd.date_range("2025-01-01T00:00:00Z", periods=24 * 320, freq="h", tz="UTC")
+    long_df = pd.DataFrame(
+        {
+            "city_id": "bangkok",
+            "timestamp_utc": long_ts,
+            "pm2_5": np.full(len(long_ts), 25.0),
+        }
+    )
+    long_feat = build_features(long_df, horizon_h=6, include_target=False)
+    assert (long_feat["month_bkk_sin"].abs() > 0.0).any()
+    assert (long_feat["month_bkk_cos"].abs() > 0.0).any()

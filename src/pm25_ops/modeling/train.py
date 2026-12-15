@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import pickle
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -386,9 +387,15 @@ def train_and_evaluate_horizon(
             artifact_obj=None,
         )
 
-    # Select winning LightGBM variant (lowest CV MAE) and fit final production artifact on full data
-    lgbm_candidates = [m for m in ("lgbm_cams_residual", "lgbm_direct") if m in cv_results]
-    winner_name = min(lgbm_candidates, key=lambda m: cv_results[m]["metrics"]["mae"])
+    # Select winning candidate across all servable models (lowest finite CV MAE)
+    # and fit final production artifact on full data.
+    ranked_candidates = sorted(
+        (m for m in cv_results if math.isfinite(float(cv_results[m]["metrics"]["mae"]))),
+        key=lambda m: float(cv_results[m]["metrics"]["mae"]),
+    )
+    if not ranked_candidates:
+        raise RuntimeError(f"No candidate model produced finite CV MAE for {city_id} +{horizon_h}h.")
+    winner_name = ranked_candidates[0]
     winner_model = model_factories[winner_name]()
     winner_model.fit(feat_df, feat_df[TARGET_COL])
 
@@ -409,12 +416,19 @@ def train_and_evaluate_horizon(
         artifact_filename=f"{city_id}_h{horizon_h}_{winner_name}.pkl",
     )
 
+    ts = pd.to_datetime(feat_df["forecast_issue_time_utc"], utc=True)
     return {
         "city_id": city_id,
         "horizon_h": horizon_h,
         "n_folds": len(folds),
         "winner_model": winner_name,
         "winner_run_id": winner_run_id,
+        "winner_estimator": winner_model,
+        "ranking": ranked_candidates,
+        "feature_cols": feature_cols,
+        "n_train_rows": int(len(feat_df)),
+        "train_start_utc": ts.min().isoformat(),
+        "train_end_utc": ts.max().isoformat(),
         "target_source": target_source,
         "cv_results": cv_results,
     }

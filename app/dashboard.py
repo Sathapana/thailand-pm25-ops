@@ -778,8 +778,9 @@ def category_hit_rate(
     ts = pd.to_datetime(df["target_time_utc"], utc=True)
     df = df[ts >= ts.max() - pd.Timedelta(days=window_days)]
     hits = [
-        classify_pm25(a)["key"] == classify_pm25(p)["key"]
+        lv_a["key"] == lv_p["key"]
         for a, p in zip(df["y_actual"], df["y_pred"], strict=True)
+        if (lv_a := classify_pm25(a)) is not None and (lv_p := classify_pm25(p)) is not None
     ]
     return float(np.mean(hits)) if hits else None
 
@@ -1036,7 +1037,13 @@ def _merge_calendar_cycles(expl: pd.DataFrame) -> pd.DataFrame:
     """
     if expl.empty:
         return expl
-    target = pd.Timestamp(expl["target_time_utc"].iloc[0]).tz_convert(BKK_TZ)
+    raw_target = expl["target_time_utc"].iloc[0] if "target_time_utc" in expl.columns else None
+    ts = pd.to_datetime(raw_target, errors="coerce")
+    if pd.isna(ts):
+        target: pd.Timestamp | None = None
+    else:
+        ts = pd.Timestamp(ts)
+        target = ts.tz_convert(BKK_TZ) if ts.tzinfo is not None else ts.tz_localize("UTC").tz_convert(BKK_TZ)
     keep = expl
     merged: list[dict[str, Any]] = []
     for cycle, value_of in _CYCLE_VALUE.items():
@@ -1046,8 +1053,13 @@ def _merge_calendar_cycles(expl: pd.DataFrame) -> pd.DataFrame:
         keep = keep.drop(index=pair.index)
         for in_model, part in pair.groupby("in_model"):
             row = part.iloc[0].to_dict()
-            row.update(feature=cycle, feature_value=value_of(target), imputed=bool(part["imputed"].any()),
-                       contribution=float(part["contribution"].sum()), in_model=bool(in_model))
+            row.update(
+                feature=cycle,
+                feature_value=value_of(target) if target is not None else np.nan,
+                imputed=bool(part["imputed"].any()),
+                contribution=float(part["contribution"].sum()),
+                in_model=bool(in_model),
+            )
             merged.append(row)
     if not merged:
         return expl
@@ -1080,17 +1092,31 @@ def format_feature_value(name: str, value: Any, lang: str = "th") -> str:
     """Readable value of a model input (``-`` when missing)."""
     from app.content import feature_label
 
-    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+    if value is None or pd.isna(value):
         return "-"
-    v = float(value)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "-"
+    if not math.isfinite(v):
+        return "-"
     if name == "month_bkk":
-        return _TH_MONTHS[int(v) - 1] if lang == "th" else pd.Timestamp(2000, int(v), 1).strftime("%B")
+        month = int(v)
+        if not 1 <= month <= 12:
+            return "-"
+        return _TH_MONTHS[month - 1] if lang == "th" else pd.Timestamp(2000, month, 1).strftime("%B")
     if name == "hour_bkk":
-        return f"{int(v):02d}:00" + (" น." if lang == "th" else "")
+        hour = int(v)
+        if not 0 <= hour <= 23:
+            return "-"
+        return f"{hour:02d}:00" + (" น." if lang == "th" else "")
     if name == "dow_bkk":
+        day = int(v)
+        if not 0 <= day <= 6:
+            return "-"
         days = ("จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์") if lang == "th" else (
             "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-        return days[int(v)]
+        return days[day]
     if name.startswith(("is_",)):
         return ("ใช่" if v >= 0.5 else "ไม่ใช่") if lang == "th" else ("yes" if v >= 0.5 else "no")
     if name.endswith(("_sin", "_cos")):
@@ -1381,7 +1407,7 @@ def _render_station_chart(st: Any, snap: dict[str, Any], *, lang: str) -> None:
             x=stations["pm2_5"],
             y=stations["station_name"],
             orientation="h",
-            marker={"color": [classify_pm25(v)["color"] for v in stations["pm2_5"]], "line": {"color": "#ffffff", "width": 2}},
+            marker={"color": [(classify_pm25(v) or {}).get("color", "#9ca3af") for v in stations["pm2_5"]], "line": {"color": "#ffffff", "width": 2}},
             text=[f"{v:.0f}" for v in stations["pm2_5"]],
             textposition="outside",
             hovertemplate="%{y}: %{x:.1f} µg/m³<extra></extra>",
@@ -1470,6 +1496,30 @@ def _value_card(label: str, value: float | None, sub: str, lang: str) -> str:
         f'<span class="pm-badge" style="background:{level["color"]};color:{level["ink"]}">{_html.escape(level[lang])}</span>'
         f'<div class="pm-sub">{_html.escape(sub)}</div></div>'
     )
+
+
+def _format_pm25_level(value: Any, lang: str = "th") -> str:
+    from app.content import classify_pm25
+
+    level = classify_pm25(value)
+    return level[lang] if level is not None else "-"
+
+
+def _peak_forecast_row(curve: pd.DataFrame) -> pd.Series | None:
+    if curve.empty or "y_pred" not in curve.columns:
+        return None
+    valid = curve.dropna(subset=["y_pred"])
+    if valid.empty:
+        return None
+    return valid.loc[valid["y_pred"].idxmax()]
+
+
+def build_forecast_table(curve: pd.DataFrame, lang: str = "th") -> pd.DataFrame:
+    """Format the next-24 h forecast curve into a display table, tolerating NaN predictions."""
+    return curve.assign(
+        time=[format_local_time(t, lang) for t in curve["target_time_utc"]],
+        level=[_format_pm25_level(v, lang) for v in curve["y_pred"]],
+    )[["time", "y_pred", "lower", "upper", "level", "horizon_h"]].round(1)
 
 
 def _forecast_at_lead(curve: pd.DataFrame, as_of: pd.Timestamp, lead_h: int) -> pd.Series | None:
@@ -1563,22 +1613,23 @@ def main() -> None:
             sub += f" · {tr('range', lang)} {row['lower']:.0f}–{row['upper']:.0f}"
         col.markdown(_value_card(tr(key, lang), float(row["y_pred"]), sub, lang), unsafe_allow_html=True)
 
-    if not curve.empty:
-        peak = curve.loc[curve["y_pred"].idxmax()]
+    peak = _peak_forecast_row(curve)
+    if peak is not None:
         level = classify_pm25(peak["y_pred"])
-        basis = tr(
-            "advice_basis",
-            lang,
-            value=f"{float(peak['y_pred']):.0f}",
-            time=format_local_time(peak["target_time_utc"], lang),
-        )
-        st.markdown(
-            f'<div class="pm-advice" style="border-color:{level["color"]}"><b>{tr("advice_title", lang)}:</b> '
-            f'{level["advice_" + lang]}<br><span class="pm-sub">'
-            f"{basis}"
-            "</span></div>",
-            unsafe_allow_html=True,
-        )
+        if level is not None:
+            basis = tr(
+                "advice_basis",
+                lang,
+                value=f"{float(peak['y_pred']):.0f}",
+                time=format_local_time(peak["target_time_utc"], lang),
+            )
+            st.markdown(
+                f'<div class="pm-advice" style="border-color:{level["color"]}"><b>{tr("advice_title", lang)}:</b> '
+                f'{level["advice_" + lang]}<br><span class="pm-sub">'
+                f"{basis}"
+                "</span></div>",
+                unsafe_allow_html=True,
+            )
 
     explanations_df: pd.DataFrame = data.get("explanations", pd.DataFrame())
     summary = driver_summary(latest_explanation(explanations_df, city, 24), lang)
@@ -1596,11 +1647,7 @@ def main() -> None:
         st.caption(tr("serving_model", lang, name=label, date=trained))
     if not curve.empty:
         with st.expander(tr("table_toggle", lang)):
-            table = curve.assign(
-                time=[format_local_time(t, lang) for t in curve["target_time_utc"]],
-                level=[classify_pm25(v)[lang] for v in curve["y_pred"]],
-            )[["time", "y_pred", "lower", "upper", "level", "horizon_h"]].round(1)
-            st.dataframe(table, width="stretch", hide_index=True)
+            st.dataframe(build_forecast_table(curve, lang), width="stretch", hide_index=True)
 
     # ---- Detail tabs -------------------------------------------------------------------
     tab_why, tab_src, tab_acc, tab_how, tab_ops = st.tabs(

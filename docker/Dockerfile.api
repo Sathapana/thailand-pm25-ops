@@ -11,13 +11,17 @@ WORKDIR /app
 # libgomp1 is required at runtime by LightGBM on slim Debian images
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 1000 appuser
 
 COPY pyproject.toml README.md ./
 COPY src ./src
 COPY configs ./configs
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir . \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 EXPOSE 8000
 

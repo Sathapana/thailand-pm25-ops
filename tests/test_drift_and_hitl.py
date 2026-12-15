@@ -22,6 +22,7 @@ from pm25_ops.monitoring.drift import (
     compute_wasserstein,
     evaluate_dual_gate,
     generate_evidently_report,
+    load_registry_mae_baselines,
     tag_meteorological_regime,
 )
 from pm25_ops.monitoring.hitl import VALID_QUALIFICATION_TAGS, HITLQualificationStore
@@ -258,6 +259,90 @@ def test_generate_evidently_report_and_cli_synthetic_smoke(tmp_path: Path) -> No
     assert expected_keys.issubset(status_data.keys())
     assert status_data["informational_regime_shift"] is True
     assert status_data["should_retrain"] is False
+
+
+def test_stratified_dual_gate_uses_registry_cv_mae_per_city_horizon(tmp_path: Path) -> None:
+    """Dual-gate evaluation stratifies per (city_id, horizon_h) using registry.json cv_mae."""
+    registry_path = tmp_path / "registry.json"
+    registry_payload = {
+        "schema_version": 1,
+        "models": {
+            "bangkok": {"6": {"cv_mae": 6.0}, "24": {"cv_mae": 7.0}},
+            "chiang_mai": {"6": {"cv_mae": 3.5}},
+        },
+    }
+    registry_path.write_text(json.dumps(registry_payload), encoding="utf-8")
+
+    baselines = load_registry_mae_baselines(registry_path)
+    assert baselines == {("bangkok", 6): 6.0, ("bangkok", 24): 7.0, ("chiang_mai", 6): 3.5}
+    assert load_registry_mae_baselines(tmp_path / "missing.json") == {}
+
+    n_hours = 72
+    ts = pd.date_range("2025-02-01T00:00:00Z", periods=n_hours, freq="h", tz="UTC")
+    # Bangkok h=6 has MAE=5.0 vs baseline 6.0 (ratio 0.83 -> nominal)
+    bkk_h6 = pd.DataFrame(
+        {
+            "city_id": "bangkok",
+            "horizon_h": 6,
+            "target_time_utc": ts,
+            "y_actual": np.full(n_hours, 40.0),
+            "y_pred": np.full(n_hours, 35.0),
+            "cams_pm2_5_forecast": np.full(n_hours, 30.0),
+            "precipitation": np.zeros(n_hours),
+            "wind_speed_10m": np.full(n_hours, 1.5),
+            "boundary_layer_height": np.full(n_hours, 350.0),
+        }
+    )
+    # Chiang Mai h=6 has MAE=5.0 vs tighter baseline 3.5 (ratio 1.43 > 1.25 -> breach!)
+    cnx_h6 = pd.DataFrame(
+        {
+            "city_id": "chiang_mai",
+            "horizon_h": 6,
+            "target_time_utc": ts,
+            "y_actual": np.full(n_hours, 30.0),
+            "y_pred": np.full(n_hours, 25.0),
+            "cams_pm2_5_forecast": np.full(n_hours, 20.0),
+            "precipitation": np.full(n_hours, 5.0),
+            "wind_speed_10m": np.full(n_hours, 4.0),
+            "boundary_layer_height": np.full(n_hours, 900.0),
+        }
+    )
+    combined = pd.concat([bkk_h6, cnx_h6], ignore_index=True)
+
+    result = evaluate_dual_gate(
+        combined,
+        validation_mae_baseline=5.0,
+        mae_ratio_threshold=1.25,
+        registry_path=registry_path,
+    )
+
+    assert set(result["slices"].keys()) == {"bangkok:h6", "chiang_mai:h6"}
+    assert result["slices"]["bangkok:h6"]["validation_mae_baseline"] == pytest.approx(6.0)
+    assert result["slices"]["bangkok:h6"]["should_retrain"] is False
+    assert result["slices"]["chiang_mai:h6"]["validation_mae_baseline"] == pytest.approx(3.5)
+    assert result["slices"]["chiang_mai:h6"]["should_retrain"] is True
+    assert result["should_retrain"] is True
+    assert any("[chiang_mai:h6]" in r for r in result["trigger_reasons"])
+    # Weather context produces non-normal regimes
+    assert "dry-stagnant" in result["regime_residuals"]
+    assert "rain-washout" in result["regime_residuals"]
+
+
+def test_tag_meteorological_regime_infers_thai_holiday_from_timestamp() -> None:
+    """When is_thai_holiday is absent, tag_meteorological_regime infers it from target_time_utc."""
+    df = pd.DataFrame(
+        {
+            "target_time_utc": [
+                pd.Timestamp("2025-04-13T05:00:00Z"),  # Songkran
+                pd.Timestamp("2025-02-11T05:00:00Z"),  # regular day
+            ],
+            "precipitation": [0.0, 0.0],
+            "wind_speed_10m": [4.0, 4.0],
+            "boundary_layer_height": [900.0, 900.0],
+        }
+    )
+    tagged = tag_meteorological_regime(df)
+    assert list(tagged["regime"]) == ["public-holiday", "normal"]
 
 
 def test_hitl_qualification_store_upsert_and_query(tmp_path: Path) -> None:

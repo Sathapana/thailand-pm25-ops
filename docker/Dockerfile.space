@@ -10,21 +10,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PM25_CONFIG_DIR=/home/user/app/configs \
     PM25_LEDGER_DIR=/home/user/app/data/ledgers
 
-# libgomp1 is required at runtime by LightGBM on slim Debian images
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -u 1000 user
+RUN useradd -m -u 1000 user
 
 USER user
 WORKDIR /home/user/app
 
-COPY --chown=user:user pyproject.toml README.md ./
-COPY --chown=user:user src ./src
+COPY --chown=user:user requirements.txt ./
+RUN pip install --no-cache-dir --user -r requirements.txt
+
 COPY --chown=user:user configs ./configs
 COPY --chown=user:user app ./app
-
-RUN pip install --no-cache-dir --user ".[dashboard]"
 
 EXPOSE 7860
 

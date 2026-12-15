@@ -222,10 +222,15 @@ def test_build_training_frame_uses_station_target_and_keeps_cams_covariate() -> 
     np.testing.assert_allclose(frame["cams_pm2_5"], world["cams"])
     row0 = frame.iloc[0]
     assert row0["pm2_5"] == pytest.approx(station.loc[row0["timestamp_utc"]])
+    # Causal forward-fill (limit=3): 2h gap at 10..11 repeats hour 9 (no future leakage).
     assert frame.loc[[10, 11], "pm2_5_is_interpolated"].all()
-    assert frame.loc[[10, 11], "pm2_5"].notna().all()
-    assert frame.loc[40:45, "pm2_5"].isna().all()
-    assert not frame.loc[40:45, "pm2_5_is_interpolated"].any()
+    assert frame.loc[10, "pm2_5"] == pytest.approx(frame.loc[9, "pm2_5"])
+    assert frame.loc[11, "pm2_5"] == pytest.approx(frame.loc[9, "pm2_5"])
+    # 6h gap at 40..45: first 3 hours forward-filled from hour 39, remaining 3 stay NaN.
+    assert frame.loc[40:42, "pm2_5_is_interpolated"].all()
+    assert frame.loc[40:42, "pm2_5"].eq(frame.loc[39, "pm2_5"]).all()
+    assert frame.loc[43:45, "pm2_5"].isna().all()
+    assert not frame.loc[43:45, "pm2_5_is_interpolated"].any()
 
 
 def test_build_training_frame_legacy_cams_mode_unchanged() -> None:
@@ -266,6 +271,135 @@ def test_reconcile_against_stations_scores_station_truth_not_cams() -> None:
     assert rec_station["residual"].tolist() == [2.0]
     assert rec_station["actual_source"].tolist() == ["air4thai"]
     assert rec_cams["y_actual"].tolist() == [80.0]
+
+
+def test_point_in_time_join_falls_back_to_open_meteo_forecast_weather() -> None:
+    """Prefer open_meteo_historical_forecast and fall back to open_meteo_forecast per hour."""
+    ts = pd.date_range("2026-12-01T00:00:00Z", periods=6, freq="h", tz="UTC")
+    aq = pd.DataFrame({"city_id": "bangkok", "source": "open_meteo_aq", "timestamp_utc": ts})
+    for var in AIR_QUALITY_VARIABLES:
+        aq[var] = 30.0
+
+    # Historical forecast covers hours 0..3 with temp=25.0
+    wx_hist = pd.DataFrame(
+        {"city_id": "bangkok", "source": "open_meteo_historical_forecast", "timestamp_utc": ts[:4]}
+    )
+    for var in WEATHER_VARIABLES:
+        wx_hist[var] = 25.0 if var == "temperature_2m" else 1.0
+
+    # Live forecast covers hours 2..5 with temp=31.0 (overlaps 2..3, extends 4..5)
+    wx_live = pd.DataFrame(
+        {"city_id": "bangkok", "source": "open_meteo_forecast", "timestamp_utc": ts[2:]}
+    )
+    for var in WEATHER_VARIABLES:
+        wx_live[var] = 31.0 if var == "temperature_2m" else 2.0
+
+    with DuckDBStore() as store:
+        store.upsert_air_quality(aq, validate=False)
+        store.upsert_weather(wx_hist, validate=False)
+        store.upsert_weather(wx_live, validate=False)
+
+        joined = store.point_in_time_join("bangkok")
+        assert len(joined) == 6
+        assert joined["weather_source"].tolist() == [
+            "open_meteo_historical_forecast",
+            "open_meteo_historical_forecast",
+            "open_meteo_historical_forecast",
+            "open_meteo_historical_forecast",
+            "open_meteo_forecast",
+            "open_meteo_forecast",
+        ]
+        assert joined["temperature_2m"].tolist() == [25.0, 25.0, 25.0, 25.0, 31.0, 31.0]
+
+
+def test_fire_hotspot_coverage_start_and_attach_avoids_full_table_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fire_hotspot_coverage_start() uses SQL MIN and attach_fire_features avoids full scan."""
+    from pm25_ops.ingestion.stations import attach_fire_features
+
+    ts = pd.date_range("2026-12-10T00:00:00Z", periods=24, freq="h", tz="UTC")
+    hotspots = pd.DataFrame(
+        {
+            "source": ["VIIRS_SNPP_NRT", "VIIRS_SNPP_NRT"],
+            "latitude": [13.8, 13.9],
+            "longitude": [100.5, 100.6],
+            "acq_time_utc": [
+                pd.Timestamp("2026-11-01T06:00:00Z"),
+                pd.Timestamp("2026-12-10T03:00:00Z"),
+            ],
+            "frp": [12.0, 18.0],
+        }
+    )
+
+    with DuckDBStore() as store:
+        assert store.fire_hotspot_coverage_start() is None
+        store.upsert_fire_hotspots(hotspots)
+        assert store.fire_hotspot_coverage_start() == pd.Timestamp("2026-11-01T06:00:00Z")
+
+        # Fail if attach_fire_features ever calls query_fire_hotspots() unbounded
+        orig_query = store.query_fire_hotspots
+
+        def bounded_only(*, start_utc=None, end_utc=None):
+            assert start_utc is not None and end_utc is not None
+            return orig_query(start_utc=start_utc, end_utc=end_utc)
+
+        monkeypatch.setattr(store, "query_fire_hotspots", bounded_only)
+        frame = pd.DataFrame(
+            {
+                "city_id": "bangkok",
+                "timestamp_utc": ts,
+                "pm2_5": 35.0,
+                "wind_speed_10m": 2.0,
+                "wind_direction_10m": 45.0,
+            }
+        )
+        out = attach_fire_features(store, frame, "bangkok")
+        assert "fire_count_200km_24h" in out.columns
+        assert out["fire_count_200km_24h"].notna().all()
+
+
+def test_reconcile_joins_weather_and_thai_holiday_context() -> None:
+    """Reconciled predictions include weather and holiday context for regime stratification."""
+    # 2026-12-05 is Father's Day in Thailand (public holiday)
+    issue = pd.Timestamp("2026-12-05T00:00:00Z")
+    target = pd.Timestamp("2026-12-05T06:00:00Z")
+    with DuckDBStore() as store:
+        aq = pd.DataFrame({"city_id": ["bangkok"], "source": ["open_meteo_aq"], "timestamp_utc": [target]})
+        for var in AIR_QUALITY_VARIABLES:
+            aq[var] = 45.0
+        wx = pd.DataFrame(
+            {"city_id": ["bangkok"], "source": ["open_meteo_forecast"], "timestamp_utc": [target]}
+        )
+        for var in WEATHER_VARIABLES:
+            wx[var] = 0.0
+        wx["precipitation"] = 4.5
+        wx["wind_speed_10m"] = 1.5
+        wx["boundary_layer_height"] = 350.0
+
+        store.upsert_air_quality(aq, validate=False)
+        store.upsert_weather(wx, validate=False)
+        store.upsert_station_pm25(
+            _station_rows("bangkok", "50t", "air4thai", pd.DatetimeIndex([target]), [40.0])
+        )
+        store.upsert_predictions(
+            pd.DataFrame(
+                {
+                    "city_id": ["bangkok"],
+                    "forecast_issue_time_utc": [issue],
+                    "target_time_utc": [target],
+                    "horizon_h": [6],
+                    "model_name": ["ridge"],
+                    "y_pred": [39.0],
+                }
+            )
+        )
+        for src in ("station", "cams"):
+            rec = store.reconcile_predictions_with_actuals(target_source=src)
+            assert rec["precipitation"].tolist() == [4.5]
+            assert rec["wind_speed_10m"].tolist() == [1.5]
+            assert rec["boundary_layer_height"].tolist() == [350.0]
+            assert rec["is_thai_holiday"].tolist() == [True]
 
 
 # --------------------------------------------------------------------------- features

@@ -21,6 +21,10 @@ logger = logging.getLogger(__name__)
 
 LAG_HOURS: tuple[int, ...] = (1, 3, 6, 12, 24, 48, 168)
 ROLLING_WINDOWS: tuple[int, ...] = (6, 24)
+# Minimum history span (in days, ~10 months) before emitting non-zero seasonal
+# month_bkk_sin / month_bkk_cos encodings; shorter histories zero them out to
+# prevent linear/tree models from extrapolating a partial-year trend.
+MIN_SEASONAL_HISTORY_DAYS: float = 300.0
 
 CAMS_COL: str = "cams_pm2_5_forecast"
 TARGET_COL: str = "target_pm2_5"
@@ -172,19 +176,55 @@ def get_feature_columns(df: pd.DataFrame, include_cams: bool = True) -> list[str
 
 
 def interpolate_short_gaps(series: pd.Series, max_gap_hours: int) -> pd.Series:
-    """Linearly fill interior NaN runs of at most ``max_gap_hours``; leave longer runs NaN.
+    """Causally forward-fill up to ``max_gap_hours`` consecutive NaNs; leave longer gaps NaN.
 
-    (``Series.interpolate(limit=n)`` would partially fill the first ``n`` hours of a
-    long outage, inventing values deep inside it.)
+    Uses strictly causal forward-fill (``ffill(limit=max_gap_hours)``) rather than
+    bidirectional interpolation so future observations never leak into lag or rolling
+    features computed at earlier timestamps.
     """
     values = series.astype(float)
     if max_gap_hours <= 0 or not values.isna().any():
         return values
-    is_na = values.isna()
-    run_id = (is_na != is_na.shift()).cumsum()
-    run_len = is_na.groupby(run_id).transform("sum")
-    filled = values.interpolate(method="linear", limit_area="inside")
-    return filled.where(~is_na | (run_len <= int(max_gap_hours)))
+    return values.ffill(limit=int(max_gap_hours))
+
+
+def _reindex_per_city_hourly(work: pd.DataFrame) -> pd.DataFrame:
+    """Reindex each city onto a contiguous hourly UTC grid before row-based shifts.
+
+    Inserted gap rows carry ``_is_orig_row = False`` and ``NaN`` feature values so
+    ``.shift(k)`` and ``.rolling(w)`` always correspond to true ``k``-hour / ``w``-hour
+    offsets. Callers filter back to ``_is_orig_row`` after computing lags and targets.
+    """
+    work = work.copy()
+    work["_is_orig_row"] = True
+    parts: list[pd.DataFrame] = []
+    one_hour = pd.Timedelta(hours=1)
+
+    for city_id, grp in work.groupby("city_id", sort=False):
+        grp = grp.drop_duplicates(subset=["forecast_issue_time_utc"], keep="last")
+        if len(grp) < 2:
+            parts.append(grp)
+            continue
+        ts = grp["forecast_issue_time_utc"]
+        min_ts = ts.iloc[0]
+        max_ts = ts.iloc[-1]
+        expected_len = int((max_ts - min_ts) // one_hour) + 1
+        offsets = ts - min_ts
+        is_hourly_aligned = bool((offsets % one_hour == pd.Timedelta(0)).all())
+        if not is_hourly_aligned or len(grp) == expected_len:
+            parts.append(grp)
+            continue
+
+        grid = pd.date_range(start=min_ts, end=max_ts, freq="h", tz="UTC")
+        reindexed = grp.set_index("forecast_issue_time_utc").reindex(grid)
+        reindexed.index.name = "forecast_issue_time_utc"
+        reindexed = reindexed.reset_index()
+        reindexed["city_id"] = city_id
+        reindexed["timestamp_utc"] = reindexed["forecast_issue_time_utc"]
+        reindexed["_is_orig_row"] = reindexed["_is_orig_row"].eq(True)
+        parts.append(reindexed)
+
+    return pd.concat(parts, ignore_index=True)
 
 
 def select_trainable_rows(feat_df: pd.DataFrame) -> pd.DataFrame:
@@ -216,6 +256,7 @@ def build_features(
     horizon_h: int = 6,
     *,
     include_target: bool = True,
+    enable_seasonal_month: bool | None = None,
 ) -> pd.DataFrame:
     """Build strict point-in-time feature table for a given forecast horizon.
 
@@ -270,8 +311,10 @@ def build_features(
     else:
         work["timestamp_utc"] = pd.to_datetime(work["timestamp_utc"], utc=True)
 
-    # Sort deterministically per city so all shifts and rollings are strictly causal.
+    # Sort deterministically per city and reindex onto a contiguous hourly grid so
+    # all row-based shifts and rolling windows correspond to exact hour offsets.
     work = work.sort_values(["city_id", "forecast_issue_time_utc"]).reset_index(drop=True)
+    work = _reindex_per_city_hourly(work)
     work["horizon_h"] = int(horizon_h)
     work["target_time_utc"] = work["forecast_issue_time_utc"] + pd.to_timedelta(
         int(horizon_h), unit="h"
@@ -329,8 +372,17 @@ def build_features(
     work["hour_bkk_cos"] = np.cos(2.0 * np.pi * hour / 24.0)
     work["dow_bkk_sin"] = np.sin(2.0 * np.pi * dow / 7.0)
     work["dow_bkk_cos"] = np.cos(2.0 * np.pi * dow / 7.0)
-    work["month_bkk_sin"] = np.sin(2.0 * np.pi * month / 12.0)
-    work["month_bkk_cos"] = np.cos(2.0 * np.pi * month / 12.0)
+    if enable_seasonal_month is True:
+        use_month = pd.Series(True, index=work.index)
+    elif enable_seasonal_month is False:
+        use_month = pd.Series(False, index=work.index)
+    else:
+        span_days = work.groupby("city_id", sort=False)["forecast_issue_time_utc"].transform(
+            lambda s: (s.max() - s.min()).total_seconds() / 86400.0
+        )
+        use_month = span_days >= MIN_SEASONAL_HISTORY_DAYS
+    work["month_bkk_sin"] = np.where(use_month, np.sin(2.0 * np.pi * month / 12.0), 0.0)
+    work["month_bkk_cos"] = np.where(use_month, np.cos(2.0 * np.pi * month / 12.0), 0.0)
     work["is_th_holiday"] = add_thai_holiday_flag(work["target_time_utc"])
     working = (dow < 5) & (work["is_th_holiday"] == 0)
     work["is_working_day_target"] = working.astype("int8")
@@ -357,7 +409,7 @@ def build_features(
             # Gap-filled hours may feed lag features but are never scored as truth.
             target_is_filled = (
                 work[INTERPOLATED_FLAG_COL]
-                .astype(bool)
+                .eq(True)
                 .groupby(work["city_id"], sort=False)
                 .shift(-int(horizon_h), fill_value=False)
                 .astype(bool)
@@ -368,4 +420,4 @@ def build_features(
         else:
             work[CAMS_RESIDUAL_COL] = np.nan
 
-    return work
+    return work.loc[work["_is_orig_row"]].drop(columns=["_is_orig_row"]).reset_index(drop=True)

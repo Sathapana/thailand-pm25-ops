@@ -289,11 +289,151 @@ def test_build_static_site_and_free_deploy_configs(tmp_path: Path) -> None:
     assert "sdk: static" in space_readme
     assert "app_file: index.html" in space_readme
 
-    req_txt = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "streamlit" in req_txt
-    assert "-e ." in req_txt
+    req_lines = [
+        line.strip()
+        for line in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert any(line.startswith("streamlit") for line in req_lines)
+    assert not any(line.startswith("-e") for line in req_lines)
 
     pages_wf = yaml.safe_load(
         (REPO_ROOT / ".github" / "workflows" / "deploy_pages.yml").read_text(encoding="utf-8")
     )
     assert "build-and-deploy" in pages_wf["jobs"]
+    assert pages_wf["jobs"]["build-and-deploy"].get("timeout-minutes") is not None
+
+
+def test_dashboard_nan_y_pred_guards() -> None:
+    from app.dashboard import _format_pm25_level, _peak_forecast_row, build_forecast_table
+
+    ts = pd.Timestamp("2026-12-15T12:00Z")
+    all_nan = pd.DataFrame(
+        [
+            {
+                "target_time_utc": ts,
+                "y_pred": float("nan"),
+                "lower": float("nan"),
+                "upper": float("nan"),
+                "horizon_h": 6,
+            }
+        ]
+    )
+    assert _peak_forecast_row(all_nan) is None
+    assert _format_pm25_level(float("nan"), "en") == "-"
+    assert _format_pm25_level(None, "th") == "-"
+
+    mixed = pd.DataFrame(
+        [
+            {
+                "target_time_utc": ts,
+                "y_pred": float("nan"),
+                "lower": float("nan"),
+                "upper": float("nan"),
+                "horizon_h": 6,
+            },
+            {
+                "target_time_utc": ts + pd.Timedelta(hours=1),
+                "y_pred": 42.0,
+                "lower": 36.0,
+                "upper": 48.0,
+                "horizon_h": 6,
+            },
+        ]
+    )
+    peak = _peak_forecast_row(mixed)
+    assert peak is not None
+    assert peak["y_pred"] == pytest.approx(42.0)
+
+    table = build_forecast_table(mixed, "en")
+    assert table["level"].iloc[0] == "-"
+    assert table["level"].iloc[1] != "-"
+
+
+def test_merge_calendar_cycles_handles_tz_naive_and_nat() -> None:
+    from app.dashboard import _merge_calendar_cycles
+
+    base_rows = [
+        {
+            "feature": "month_bkk_sin",
+            "group": "time",
+            "feature_value": -0.5,
+            "imputed": False,
+            "contribution": 1.5,
+            "in_model": True,
+        },
+        {
+            "feature": "month_bkk_cos",
+            "group": "time",
+            "feature_value": 0.87,
+            "imputed": False,
+            "contribution": 0.5,
+            "in_model": True,
+        },
+    ]
+
+    naive_df = pd.DataFrame(
+        [{**r, "target_time_utc": pd.Timestamp("2026-12-15 18:00:00")} for r in base_rows]
+    )
+    merged_naive = _merge_calendar_cycles(naive_df)
+    assert len(merged_naive) == 1
+    assert merged_naive["feature"].iloc[0] == "month_bkk"
+    assert merged_naive["feature_value"].iloc[0] == pytest.approx(12.0)
+    assert merged_naive["contribution"].iloc[0] == pytest.approx(2.0)
+
+    nat_df = pd.DataFrame([{**r, "target_time_utc": pd.NaT} for r in base_rows])
+    merged_nat = _merge_calendar_cycles(nat_df)
+    assert len(merged_nat) == 1
+    assert merged_nat["feature"].iloc[0] == "month_bkk"
+    assert pd.isna(merged_nat["feature_value"].iloc[0])
+    assert merged_nat["contribution"].iloc[0] == pytest.approx(2.0)
+
+
+def test_format_feature_value_bounds_and_invalid_inputs() -> None:
+    from app.dashboard import format_feature_value
+
+    for bad_month in (0, 13, -1, 99):
+        assert format_feature_value("month_bkk", bad_month, "th") == "-"
+        assert format_feature_value("month_bkk", bad_month, "en") == "-"
+
+    for bad_dow in (-1, 7, 100):
+        assert format_feature_value("dow_bkk", bad_dow, "th") == "-"
+        assert format_feature_value("dow_bkk", bad_dow, "en") == "-"
+
+    for bad_hour in (-1, 24, 99):
+        assert format_feature_value("hour_bkk", bad_hour, "th") == "-"
+        assert format_feature_value("hour_bkk", bad_hour, "en") == "-"
+
+    for bad_val in ("not-a-number", None, pd.NA, float("nan"), float("inf"), float("-inf")):
+        assert format_feature_value("pm2_5_current", bad_val, "en") == "-"
+        assert format_feature_value("month_bkk", bad_val, "en") == "-"
+
+    assert format_feature_value("month_bkk", 12, "en") == "December"
+    assert format_feature_value("dow_bkk", 0, "en") == "Monday"
+    assert format_feature_value("hour_bkk", 8, "en") == "08:00"
+
+
+def test_docker_and_ci_hardening_contracts() -> None:
+    dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    for pattern in (".git/", ".venv/", "data/", "mlruns/", "artifacts/", "site/", ".env*"):
+        assert pattern in dockerignore
+
+    api_df = (REPO_ROOT / "docker" / "Dockerfile.api").read_text(encoding="utf-8")
+    assert "USER " in api_df and "USER root" not in api_df
+
+    space_df = (REPO_ROOT / "docker" / "Dockerfile.space").read_text(encoding="utf-8")
+    assert "-r requirements.txt" in space_df
+    assert ".[dashboard]" not in space_df
+
+    ct_wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "continuous_train.yml").read_text(encoding="utf-8")
+    )
+    assert ct_wf.get("permissions", {}).get("contents") == "read"
+    ct_raw = (REPO_ROOT / ".github" / "workflows" / "continuous_train.yml").read_text(encoding="utf-8")
+    assert ".[monitoring]" in ct_raw
+    assert "active_city_ids" in ct_raw
+    assert "HF_DATASET_REPO" in ct_raw
+
+    pages_raw = (REPO_ROOT / ".github" / "workflows" / "deploy_pages.yml").read_text(encoding="utf-8")
+    assert "hourly_job" not in pages_raw
+    assert "pip install --quiet huggingface_hub" not in pages_raw

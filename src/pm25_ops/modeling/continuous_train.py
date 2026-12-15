@@ -15,12 +15,14 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from pm25_ops.config import active_city_ids
 from pm25_ops.features.pipeline import (
     CAMS_COL,
     TARGET_COL,
@@ -31,9 +33,19 @@ from pm25_ops.features.pipeline import (
 from pm25_ops.modeling.baselines import PersistenceBaseline, SeasonalNaive24hBaseline
 from pm25_ops.modeling.conformal import SplitConformalInterval, compute_interval_coverage
 from pm25_ops.modeling.golden_events import GOLDEN_EVENTS, evaluate_golden_events
+from pm25_ops.modeling.hub_registry import (
+    DEFAULT_MODEL_DIR,
+    DISPLAY_NAMES,
+    SCHEMA_VERSION,
+    ChampionResult,
+    _git_commit,
+    _json_safe,
+    export_champion,
+    write_registry_index,
+)
 from pm25_ops.modeling.registry import ALIAS_CHAMPION, ModelRegistryManager
 from pm25_ops.modeling.train import (
-    LightGBMForecaster,
+    build_model_factories,
     expanding_window_splits,
     generate_synthetic_bangkok_data,
     train_and_evaluate_horizon,
@@ -85,8 +97,13 @@ def _calibrate_and_check_golden_events(
     train_df = feat_df.iloc[last_fold.train_idx]
     calib_df = feat_df.iloc[last_fold.val_idx].copy()
 
-    mode = "cams_residual" if winner_mode == "lgbm_cams_residual" else "direct"
-    calib_model = LightGBMForecaster(mode=mode, feature_cols=feature_cols, params=lgbm_params)
+    has_cams = CAMS_COL in feat_df.columns and feat_df[CAMS_COL].notna().all()
+    factories = build_model_factories(feature_cols, has_cams=has_cams, lgbm_params=lgbm_params)
+    if winner_mode not in factories:
+        raise ValueError(
+            f"Unsupported winner model {winner_mode!r} (available: {sorted(factories)})"
+        )
+    calib_model = factories[winner_mode]()
     calib_model.fit(train_df, train_df[TARGET_COL])
     calib_preds = calib_model.predict(calib_df)
     calib_true = calib_df[TARGET_COL].to_numpy(dtype=float)
@@ -146,14 +163,16 @@ def _calibrate_and_check_golden_events(
 
 def run_continuous_training(
     *,
-    cities: list[str],
+    cities: list[str] | None = None,
     horizons: list[int],
     force: bool = False,
     synthetic_smoke: bool = False,
     mlflow_tracking_uri: str = "./mlruns",
     report_dir: str | Path = "data/reports",
+    model_dir: str | Path = DEFAULT_MODEL_DIR,
 ) -> dict[str, Any]:
     """Execute the dual-gated Continuous Training workflow and return structured summary."""
+    resolved_cities = list(cities) if cities else active_city_ids()
     report_path = Path(report_dir)
     drift_status = _read_drift_status(report_path)
 
@@ -163,17 +182,18 @@ def run_continuous_training(
             "force": False,
             "drift_status_found": True,
             "should_retrain": False,
-            "cities": cities,
-            "horizons": horizons,
+            "cities": resolved_cities,
+            "horizons": [int(h) for h in horizons],
             "models": [],
         }
-        return summary
+        return _json_safe(summary)
 
     registry = ModelRegistryManager(tracking_uri=mlflow_tracking_uri)
     lgbm_params = {"n_estimators": 40, "num_leaves": 15} if synthetic_smoke else None
     model_summaries: list[dict[str, Any]] = []
+    exported_any = False
 
-    for city in cities:
+    for city in resolved_cities:
         raw_df = _load_city_dataset(city, synthetic_smoke=synthetic_smoke)
         for h in horizons:
             horizon_h = int(h)
@@ -213,6 +233,42 @@ def run_continuous_training(
                 golden_events_passed=bool(golden_summary["passed"]),
             )
 
+            exported_artifact_dir: str | None = None
+            if promotion.get("promoted"):
+                champion_meta = {
+                    "schema_version": SCHEMA_VERSION,
+                    "city_id": city,
+                    "horizon_h": horizon_h,
+                    "champion": winner_name,
+                    "display_name": DISPLAY_NAMES.get(winner_name, winner_name),
+                    "ranking": list(train_res.get("ranking", [winner_name])),
+                    "cv": {name: res["metrics"] for name, res in train_res["cv_results"].items()},
+                    "cv_n_folds": int(train_res["n_folds"]),
+                    "conformal": {
+                        "q80": conformal_summary["q_80"],
+                        "q90": conformal_summary["q_90"],
+                        "n_calib": conformal_summary["n_calib"],
+                    },
+                    "n_train_rows": int(train_res["n_train_rows"]),
+                    "train_start_utc": train_res["train_start_utc"],
+                    "train_end_utc": train_res["train_end_utc"],
+                    "target_source": train_res["target_source"],
+                    "trained_at_utc": datetime.now(UTC).replace(microsecond=0).isoformat(),
+                    "git_commit": _git_commit(),
+                    "mlflow_run_id": winner_run_id,
+                    "challenger_version": challenger_version,
+                }
+                champion_result = ChampionResult(
+                    city_id=city,
+                    horizon_h=horizon_h,
+                    champion=winner_name,
+                    model=train_res["winner_estimator"],
+                    feature_columns=list(train_res["feature_cols"]),
+                    metadata=champion_meta,
+                )
+                exported_artifact_dir = str(export_champion(champion_result, model_dir))
+                exported_any = True
+
             model_summaries.append(
                 {
                     "city_id": city,
@@ -225,25 +281,31 @@ def run_continuous_training(
                     "conformal": conformal_summary,
                     "golden_events": golden_summary,
                     "promotion": promotion,
+                    "exported_artifact_dir": exported_artifact_dir,
                 }
             )
 
-    summary = {
-        "status": "completed",
-        "force": bool(force),
-        "synthetic_smoke": bool(synthetic_smoke),
-        "drift_status_found": drift_status is not None,
-        "should_retrain": True if force else bool(drift_status.get("should_retrain", True))
-        if drift_status is not None
-        else True,
-        "cities": cities,
-        "horizons": [int(h) for h in horizons],
-        "models": model_summaries,
-    }
+    if exported_any:
+        write_registry_index(model_dir)
+
+    summary = _json_safe(
+        {
+            "status": "completed",
+            "force": bool(force),
+            "synthetic_smoke": bool(synthetic_smoke),
+            "drift_status_found": drift_status is not None,
+            "should_retrain": True if force else bool(drift_status.get("should_retrain", True))
+            if drift_status is not None
+            else True,
+            "cities": resolved_cities,
+            "horizons": [int(h) for h in horizons],
+            "models": model_summaries,
+        }
+    )
 
     report_path.mkdir(parents=True, exist_ok=True)
     (report_path / "continuous_train_summary.json").write_text(
-        json.dumps(summary, indent=2), encoding="utf-8"
+        json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8"
     )
     return summary
 
@@ -255,8 +317,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cities",
         nargs="+",
-        default=["bangkok", "chiang_mai"],
-        help="Target city IDs (default: bangkok chiang_mai)",
+        default=None,
+        help="Target city IDs (default: every city marked active in configs/cities.yaml)",
     )
     parser.add_argument(
         "--horizons",
@@ -285,6 +347,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="data/reports",
         help="Directory containing drift_status.json and CT outputs (default: data/reports)",
     )
+    parser.add_argument(
+        "--model-dir",
+        default=str(DEFAULT_MODEL_DIR),
+        help="Directory for exported pickle-free RegistryModel artifacts (default: artifacts/models)",
+    )
     return parser.parse_args(argv)
 
 
@@ -298,8 +365,9 @@ def main(argv: list[str] | None = None) -> int:
         synthetic_smoke=args.synthetic_smoke,
         mlflow_tracking_uri=args.mlflow_tracking_uri,
         report_dir=args.report_dir,
+        model_dir=args.model_dir,
     )
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(_json_safe(summary), indent=2, allow_nan=False))
     return 0
 
 

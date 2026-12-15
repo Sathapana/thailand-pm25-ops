@@ -362,9 +362,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    from huggingface_hub.utils import disable_progress_bars
-
-    disable_progress_bars()  # one line per file per hourly run would flood the CI log
+    try:
+        from huggingface_hub.utils import disable_progress_bars
+    except ImportError:
+        disable_progress_bars = None
+    if disable_progress_bars is not None:
+        disable_progress_bars()  # one line per file per hourly run would flood the CI log
     args = parse_args(argv)
     if not args.repo_id:
         logger.warning("No dataset repo given (--repo-id or HF_DATASET_REPO); nothing to do.")

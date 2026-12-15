@@ -20,6 +20,7 @@ concurrency:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -38,20 +39,37 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .
 
-      - name: Restore history from Hugging Face Dataset (read-only)
+      - name: Pull pre-computed ledgers from Hugging Face Dataset (read-only)
         continue-on-error: true
         env:
           HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
-        run: |
-          python -m pm25_ops.storage.hf_history pull --db-path data/pm25_ops.duckdb
-
-      - name: Score live Open-Meteo feeds & evaluate drift
-        env:
-          PM25_MODEL_REPO: ${{ vars.PM25_MODEL_REPO }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          python -m pm25_ops.scoring.hourly_job --horizons 6 24
-          python -m pm25_ops.monitoring.drift --ledger-dir data/ledgers --output-dir data/reports
+          if [ -z "$HF_DATASET_REPO" ]; then
+            echo "HF_DATASET_REPO not set; static site will fall back to demo ledgers."
+            exit 0
+          fi
+          python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+
+          snapshot_download(
+              repo_id=os.environ["HF_DATASET_REPO"],
+              repo_type="dataset",
+              local_dir="data",
+              token=os.environ.get("HF_TOKEN") or None,
+              allow_patterns=["ledgers/*"],
+          )
+          PY
+
+      - name: Evaluate drift from pre-computed ledgers
+        continue-on-error: true
+        run: |
+          if [ -f data/ledgers/reconciled.parquet ]; then
+            python -m pm25_ops.monitoring.drift --ledger-dir data/ledgers --output-dir data/reports
+          else
+            echo "No pre-computed ledgers available; skipping drift evaluation (demo fallback)."
+          fi
 
       - name: Build static HTML dashboard site/
         run: |
@@ -78,7 +96,6 @@ jobs:
             echo "HF_TOKEN or HF_STATIC_SPACE_REPO not set; skipping HF Static Space sync."
             exit 0
           fi
-          pip install --quiet huggingface_hub
           python - <<'PY'
           import os
           from huggingface_hub import HfApi

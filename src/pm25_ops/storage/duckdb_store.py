@@ -11,7 +11,7 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
-from pm25_ops.features.pipeline import interpolate_short_gaps
+from pm25_ops.features.pipeline import add_thai_holiday_flag, interpolate_short_gaps
 from pm25_ops.ingestion.schemas import (
     AEROSOL_VARIABLES,
     AIR_QUALITY_VARIABLES,
@@ -36,6 +36,62 @@ TARGET_SOURCES: tuple[str, ...] = ("station", "cams")
 _STATION_SOURCE_PRIORITY_SQL = (
     "CASE WHEN source = 'air4thai' THEN 0 WHEN source = 'openaq_archive' THEN 1 ELSE 2 END"
 )
+
+# Historical forecast is the primary weather archive; hourly_job writes open_meteo_forecast
+# for recent hours, so weekly retraining prefers historical_forecast and falls back to
+# open_meteo_forecast per hour.
+_WEATHER_SOURCE_PRIORITY_SQL = (
+    "CASE WHEN source = 'open_meteo_historical_forecast' THEN 0 "
+    "WHEN source = 'open_meteo_forecast' THEN 1 ELSE 2 END"
+)
+
+
+def _weather_prioritized_cte(weather_source: str | None) -> tuple[str, list[object]]:
+    """SQL CTE yielding one weather row per ``(city_id, timestamp_utc)``.
+
+    When ``weather_source`` is ``"open_meteo_historical_forecast"`` (default), prefers
+    ``open_meteo_historical_forecast`` and falls back to ``open_meteo_forecast``.
+    When ``weather_source`` is ``None``, ranks all weather sources by priority.
+    Any other explicit source filters strictly to that source.
+    """
+    params: list[object] = []
+    if weather_source is None:
+        source_filter = ""
+    elif weather_source == "open_meteo_historical_forecast":
+        source_filter = (
+            "WHERE source IN ('open_meteo_historical_forecast', 'open_meteo_forecast')"
+        )
+    else:
+        source_filter = "WHERE source = ?"
+        params.append(weather_source)
+
+    cte = f"""
+        wx_prioritized AS (
+            SELECT
+                city_id,
+                source,
+                timestamp_utc,
+                temperature_2m,
+                relative_humidity_2m,
+                precipitation,
+                wind_speed_10m,
+                wind_direction_10m,
+                boundary_layer_height,
+                surface_pressure
+            FROM (
+                SELECT
+                    *,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY city_id, timestamp_utc
+                        ORDER BY {_WEATHER_SOURCE_PRIORITY_SQL}
+                    ) AS rn
+                FROM weather_hourly
+                {source_filter}
+            )
+            WHERE rn = 1
+        )
+    """
+    return cte, params
 
 
 def _city_station_target_cte(aggregation: str) -> str:
@@ -300,6 +356,14 @@ class DuckDBStore:
         finally:
             self.conn.unregister("_fire_stage")
         return len(stage)
+
+    def fire_hotspot_coverage_start(self) -> pd.Timestamp | None:
+        """Return the earliest ``acq_time_utc`` in ``fire_hotspots`` without loading the table."""
+        rows = self.conn.execute("SELECT MIN(acq_time_utc) FROM fire_hotspots").fetchall()
+        if not rows or rows[0][0] is None:
+            return None
+        ts = pd.Timestamp(rows[0][0])
+        return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
 
     def query_fire_hotspots(
         self,
@@ -723,17 +787,21 @@ class DuckDBStore:
         city_id: str,
         *,
         aq_source: str = "open_meteo_aq",
-        weather_source: str = "open_meteo_historical_forecast",
+        weather_source: str | None = "open_meteo_historical_forecast",
         start_utc: datetime | str | None = None,
         end_utc: datetime | str | None = None,
     ) -> pd.DataFrame:
         """Join hourly AQ and weather strictly on ``(city_id, timestamp_utc)``.
 
+        When ``weather_source`` is ``"open_meteo_historical_forecast"`` (default), prefers
+        ``open_meteo_historical_forecast`` and falls back per hour to ``open_meteo_forecast``
+        so recent hours collected by ``hourly_job`` are included in weekly retraining.
         Returns one row per aligned UTC hour ordered chronologically, ready for
         lag/horizon feature engineering with zero future leakage.
         """
-        clauses = ["aq.city_id = ?", "aq.source = ?", "wx.source = ?"]
-        params: list[object] = [city_id, aq_source, weather_source]
+        wx_cte, wx_params = _weather_prioritized_cte(weather_source)
+        clauses = ["aq.city_id = ?", "aq.source = ?"]
+        params: list[object] = [*wx_params, city_id, aq_source]
         if start_utc is not None:
             clauses.append("aq.timestamp_utc >= ?")
             params.append(pd.Timestamp(start_utc).tz_convert("UTC").to_pydatetime())
@@ -742,6 +810,7 @@ class DuckDBStore:
             params.append(pd.Timestamp(end_utc).tz_convert("UTC").to_pydatetime())
 
         sql = f"""
+            WITH {wx_cte}
             SELECT
                 aq.city_id,
                 aq.timestamp_utc,
@@ -764,7 +833,7 @@ class DuckDBStore:
                 wx.boundary_layer_height,
                 wx.surface_pressure
             FROM air_quality_hourly AS aq
-            INNER JOIN weather_hourly AS wx
+            INNER JOIN wx_prioritized AS wx
                 ON aq.city_id = wx.city_id
                AND aq.timestamp_utc = wx.timestamp_utc
             WHERE {' AND '.join(clauses)}
@@ -789,7 +858,8 @@ class DuckDBStore:
         truth (``query_city_station_target``); ``"cams"`` keeps the legacy join to
         ``air_quality_hourly`` (CAMS model values). Both enforce
         ``forecast_issue_time_utc < target_time_utc`` and (when supplied)
-        ``target_time_utc <= as_of_utc``.
+        ``target_time_utc <= as_of_utc``, and LEFT JOIN weather + Thai holiday
+        context columns for regime-stratified drift monitoring.
         """
         if target_source not in TARGET_SOURCES:
             raise ValueError(f"target_source must be one of {TARGET_SOURCES}, got {target_source!r}")
@@ -801,11 +871,12 @@ class DuckDBStore:
                 aggregation=aggregation,
             )
 
+        wx_cte, wx_params = _weather_prioritized_cte(None)
         clauses = [
             "aq.source = ?",
             "p.forecast_issue_time_utc < p.target_time_utc",
         ]
-        params: list[object] = [aq_source]
+        params: list[object] = [*wx_params, aq_source]
         if city_id is not None:
             clauses.append("p.city_id = ?")
             params.append(city_id)
@@ -814,6 +885,7 @@ class DuckDBStore:
             params.append(pd.Timestamp(as_of_utc).tz_convert("UTC").to_pydatetime())
 
         sql = f"""
+            WITH {wx_cte}
             SELECT
                 p.city_id,
                 p.forecast_issue_time_utc,
@@ -825,19 +897,33 @@ class DuckDBStore:
                 p.y_pred_lower,
                 p.y_pred_upper,
                 aq.pm2_5 AS y_actual,
-                (aq.pm2_5 - p.y_pred) AS residual
+                (aq.pm2_5 - p.y_pred) AS residual,
+                wx.temperature_2m,
+                wx.relative_humidity_2m,
+                wx.precipitation,
+                wx.wind_speed_10m,
+                wx.boundary_layer_height
             FROM predictions_hourly AS p
             INNER JOIN air_quality_hourly AS aq
                 ON p.city_id = aq.city_id
                AND p.target_time_utc = aq.timestamp_utc
+            LEFT JOIN wx_prioritized AS wx
+                ON p.city_id = wx.city_id
+               AND p.target_time_utc = wx.timestamp_utc
             WHERE {' AND '.join(clauses)}
             ORDER BY p.city_id, p.target_time_utc, p.horizon_h, p.model_name;
         """
         df = self.conn.execute(sql, params).fetchdf()
-        return _normalize_utc_columns(
+        df = _normalize_utc_columns(
             df,
             ("forecast_issue_time_utc", "target_time_utc"),
         )
+        df["is_thai_holiday"] = (
+            add_thai_holiday_flag(df["target_time_utc"]).astype(bool)
+            if not df.empty
+            else pd.Series(dtype=bool)
+        )
+        return df
 
     def _reconcile_against_stations(
         self,
@@ -847,8 +933,9 @@ class DuckDBStore:
         min_stations: int,
         aggregation: str,
     ) -> pd.DataFrame:
+        wx_cte, wx_params = _weather_prioritized_cte(None)
         clauses = ["p.forecast_issue_time_utc < p.target_time_utc"]
-        params: list[object] = [int(min_stations)]
+        params: list[object] = [int(min_stations), *wx_params]
         if city_id is not None:
             clauses.append("p.city_id = ?")
             params.append(city_id)
@@ -857,7 +944,8 @@ class DuckDBStore:
             params.append(pd.Timestamp(as_of_utc).tz_convert("UTC").to_pydatetime())
 
         sql = f"""
-            WITH {_city_station_target_cte(aggregation)}
+            WITH {_city_station_target_cte(aggregation)},
+            {wx_cte}
             SELECT
                 p.city_id,
                 p.forecast_issue_time_utc,
@@ -871,16 +959,30 @@ class DuckDBStore:
                 t.pm2_5 AS y_actual,
                 (t.pm2_5 - p.y_pred) AS residual,
                 t.n_stations,
-                t.target_source AS actual_source
+                t.target_source AS actual_source,
+                wx.temperature_2m,
+                wx.relative_humidity_2m,
+                wx.precipitation,
+                wx.wind_speed_10m,
+                wx.boundary_layer_height
             FROM predictions_hourly AS p
             INNER JOIN city_target AS t
                 ON p.city_id = t.city_id
                AND p.target_time_utc = t.timestamp_utc
+            LEFT JOIN wx_prioritized AS wx
+                ON p.city_id = wx.city_id
+               AND p.target_time_utc = wx.timestamp_utc
             WHERE {' AND '.join(clauses)}
             ORDER BY p.city_id, p.target_time_utc, p.horizon_h, p.model_name;
         """
         df = self.conn.execute(sql, params).fetchdf()
-        return _normalize_utc_columns(df, ("forecast_issue_time_utc", "target_time_utc"))
+        df = _normalize_utc_columns(df, ("forecast_issue_time_utc", "target_time_utc"))
+        df["is_thai_holiday"] = (
+            add_thai_holiday_flag(df["target_time_utc"]).astype(bool)
+            if not df.empty
+            else pd.Series(dtype=bool)
+        )
+        return df
 
     def export_partitioned_parquet(
         self,

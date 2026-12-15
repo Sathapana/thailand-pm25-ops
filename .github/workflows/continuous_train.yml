@@ -12,6 +12,9 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 concurrency:
   group: pm25-continuous-training
   cancel-in-progress: false
@@ -30,10 +33,39 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: Install pm25_ops package
+      - name: Install pm25_ops package with monitoring extras
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
+          pip install -e ".[monitoring]"
+
+      - name: Restore history and ledgers from Hugging Face Dataset
+        continue-on-error: true
+        env:
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$HF_DATASET_REPO" ]; then
+            echo "HF_DATASET_REPO not set; skipping dataset restore."
+            exit 0
+          fi
+          python -m pm25_ops.storage.hf_history pull --db-path data/pm25_ops.duckdb
+          python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+
+          snapshot_download(
+              repo_id=os.environ["HF_DATASET_REPO"],
+              repo_type="dataset",
+              local_dir="data",
+              token=os.environ.get("HF_TOKEN") or None,
+              allow_patterns=["ledgers/*"],
+          )
+          PY
+          for city in $(python -c "from pm25_ops.config import active_city_ids; print(' '.join(active_city_ids()))"); do
+            python -m pm25_ops.ingestion.stations build-dataset \
+              --city "$city" --db-path data/pm25_ops.duckdb --output-dir data/processed \
+              || echo "::warning::$city: no training rows yet; skipping dataset build."
+          done
 
       - name: Run Level 3 dual-gate drift monitoring
         run: |
@@ -50,12 +82,41 @@ jobs:
           if [ "$FORCE_RETRAIN_INPUT" = "true" ] || [ "$EVENT_SCHEDULE" = "0 3 1 * *" ]; then
             EXTRA_ARGS="--force"
           fi
+          CITIES=$(python -c "from pm25_ops.config import active_city_ids; print(' '.join(active_city_ids()))")
           python -m pm25_ops.modeling.continuous_train \
-            --cities bangkok chiang_mai \
+            --cities $CITIES \
             --horizons 6 24 \
             --mlflow-tracking-uri ./mlruns \
             --report-dir data/reports \
             $EXTRA_ARGS
+
+      - name: Publish promoted models to Hugging Face model repo
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_MODEL_REPO: ${{ vars.HF_MODEL_REPO }}
+          PM25_MODEL_REPO: ${{ vars.PM25_MODEL_REPO }}
+        run: |
+          MODEL_REPO="${HF_MODEL_REPO:-$PM25_MODEL_REPO}"
+          if [ -z "$HF_TOKEN" ] || [ -z "$MODEL_REPO" ]; then
+            echo "HF_TOKEN or HF_MODEL_REPO not configured; skipping model push."
+            exit 0
+          fi
+          if [ ! -f data/reports/continuous_train_summary.json ]; then
+            echo "No continuous_train_summary.json found; skipping model push."
+            exit 0
+          fi
+          PROMOTED=$(python -c "import json; d = json.load(open('data/reports/continuous_train_summary.json')); print('true' if any(m.get('promotion', {}).get('promoted') for m in d.get('models', [])) else 'false')")
+          if [ "$PROMOTED" != "true" ]; then
+            echo "No models were promoted in this run; skipping model push."
+            exit 0
+          fi
+          python -m pm25_ops.modeling.hub_registry pull \
+            --repo-id "$MODEL_REPO" --model-dir artifacts/models || true
+          python -m pm25_ops.modeling.hub_registry train \
+            --horizons 6 24 --skip-missing \
+            --data-dir data/processed --model-dir artifacts/models
+          python -m pm25_ops.modeling.hub_registry push \
+            --repo-id "$MODEL_REPO" --model-dir artifacts/models
 
       - name: Upload drift and continuous training reports
         uses: actions/upload-artifact@v4

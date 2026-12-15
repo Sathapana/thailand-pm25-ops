@@ -10,12 +10,19 @@ import numpy as np
 import pytest
 import yaml
 
+from pm25_ops.config import active_city_ids
 from pm25_ops.modeling.conformal import (
     AdaptiveConformalInterval,
     SplitConformalInterval,
     compute_interval_coverage,
 )
+from pm25_ops.modeling.continuous_train import (
+    _calibrate_and_check_golden_events,
+    _json_safe,
+)
 from pm25_ops.modeling.continuous_train import main as ct_main
+from pm25_ops.modeling.continuous_train import parse_args as ct_parse_args
+from pm25_ops.modeling.hub_registry import load_registry_model
 from pm25_ops.modeling.registry import (
     ALIAS_CHALLENGER,
     ALIAS_CHAMPION,
@@ -23,6 +30,7 @@ from pm25_ops.modeling.registry import (
     ModelRegistryManager,
     resolve_tracking_uri,
 )
+from pm25_ops.modeling.train import generate_synthetic_bangkok_data, train_and_evaluate_horizon
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -235,6 +243,7 @@ def test_continuous_train_cli_skip_and_force_smoke(
     assert skip_out["models"] == []
 
     # 2. With --force: retrains, calibrates conformal intervals, checks Golden Events, promotes
+    model_dir = tmp_path / "models"
     rc_force = ct_main(
         [
             "--cities",
@@ -248,6 +257,8 @@ def test_continuous_train_cli_skip_and_force_smoke(
             str(mlruns_dir),
             "--report-dir",
             str(report_dir),
+            "--model-dir",
+            str(model_dir),
         ]
     )
     assert rc_force == 0
@@ -261,6 +272,62 @@ def test_continuous_train_cli_skip_and_force_smoke(
         assert entry["golden_events"]["passed"] is True
         assert entry["promotion"]["promoted"] is True
         assert mgr.get_alias_version(entry["model_name"], ALIAS_CHAMPION) == "1"
+        assert entry["exported_artifact_dir"] is not None
+        loaded = load_registry_model(model_dir, entry["city_id"], entry["horizon_h"])
+        assert loaded is not None
+        assert loaded.metadata["champion"] == entry["winner_model"]
+
+    assert (model_dir / "registry.json").exists()
+    assert not list(model_dir.rglob("*.pkl"))
+
+
+def test_train_and_ct_support_all_candidates_json_safe_and_active_cities_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Champion selection allows Ridge/all candidates, CT defaults to active cities, and NaN is JSON-safe."""
+    # Default --cities is None so run_continuous_training resolves active_city_ids().
+    parsed = ct_parse_args([])
+    assert parsed.cities is None
+    assert len(active_city_ids()) >= 2
+
+    # _json_safe strips NaN / Inf so strict JSON serialization never fails.
+    sanitized = _json_safe({"mae": float("nan"), "rmse": float("inf"), "nested": [1.5, float("-inf")]})
+    assert sanitized == {"mae": None, "rmse": None, "nested": [1.5, None]}
+    assert json.dumps(sanitized, allow_nan=False)
+
+    # Force Ridge to have the lowest CV MAE and verify train_and_evaluate_horizon picks it.
+    raw_df = generate_synthetic_bangkok_data(n_hours=24 * 30, city_id="bangkok", seed=7)
+    import pm25_ops.modeling.train as train_mod
+
+    orig_cv = train_mod.cross_validate_models
+
+    def _cv_with_ridge_best(*args, **kwargs):
+        res = orig_cv(*args, **kwargs)
+        res["ridge"]["metrics"]["mae"] = 0.001
+        return res
+
+    monkeypatch.setattr(train_mod, "cross_validate_models", _cv_with_ridge_best)
+    out = train_and_evaluate_horizon(
+        raw_df,
+        horizon_h=6,
+        city_id="bangkok",
+        n_splits=2,
+        tracking_uri=str(tmp_path / "mlruns"),
+        lgbm_params={"n_estimators": 10, "num_leaves": 7},
+    )
+    assert out["winner_model"] == "ridge"
+    assert out["ranking"][0] == "ridge"
+
+    # Calibration & Golden Events also work cleanly for Ridge winner.
+    conformal_summary, golden_summary = _calibrate_and_check_golden_events(
+        raw_df,
+        city_id="bangkok",
+        horizon_h=6,
+        winner_mode="ridge",
+        lgbm_params={"n_estimators": 10, "num_leaves": 7},
+    )
+    assert conformal_summary["q_90"] >= conformal_summary["q_80"] >= 0.0
+    assert isinstance(golden_summary["passed"], bool)
 
 
 def test_continuous_train_workflow_yaml_valid() -> None:

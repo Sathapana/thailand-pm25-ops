@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -180,10 +182,10 @@ def test_push_and_pull_use_only_registry_files(champion: ChampionResult, tmp_pat
             (dest / f.name).write_bytes(f.read_bytes())
         return kw["local_dir"]
 
-    import huggingface_hub
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.HfApi = FakeApi  # type: ignore[attr-defined]
+    fake_hf.snapshot_download = fake_snapshot_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
 
     url = push_registry(src, "u/r")
     assert url.endswith("/commit/123")
@@ -237,3 +239,31 @@ def test_cli_train_defaults_to_active_cities_and_skips_missing(raw: pd.DataFrame
     for city in active_city_ids():
         if city != "bangkok":
             assert f"{city}: no dataset" in out
+
+
+def test_cli_train_works_without_huggingface_hub(
+    raw: pd.DataFrame, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline `train` CLI must not fail when optional `huggingface_hub` is absent."""
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.utils", None)
+
+    data_dir = tmp_path / "processed"
+    data_dir.mkdir()
+    raw.to_parquet(data_dir / "bangkok.parquet", index=False)
+    model_dir = tmp_path / "models"
+    rc = hub_registry.main(
+        [
+            "train",
+            "--cities",
+            "bangkok",
+            "--horizons",
+            "6",
+            "--data-dir",
+            str(data_dir),
+            "--model-dir",
+            str(model_dir),
+        ]
+    )
+    assert rc == 0
+    assert (model_dir / "bangkok" / "h6" / "model.json").exists()

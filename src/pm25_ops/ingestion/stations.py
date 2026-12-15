@@ -133,7 +133,7 @@ def attach_fire_features(store, frame: pd.DataFrame, city_id: str) -> pd.DataFra
         hotspots,
         latitude=city.latitude,
         longitude=city.longitude,
-        coverage_start_utc=store.query_fire_hotspots()["acq_time_utc"].min(),
+        coverage_start_utc=store.fire_hotspot_coverage_start(),
     )
     covered = int(out["fire_count_200km_24h"].notna().sum())
     logger.info("Fire features for %s: %d of %d hours inside hotspot coverage.", city_id, covered, len(out))

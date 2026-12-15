@@ -418,14 +418,14 @@ def push_registry(
     commit_message: str = "Update PM2.5 champion models",
 ) -> str:
     """Create the model repo if needed and upload the registry folder. Returns the commit URL."""
-    from huggingface_hub import HfApi
-
     root = Path(model_root)
     if not any(root.glob("*/h*/model.json")):
         # Pushing an empty folder would publish an index that lists no models.
         raise FileNotFoundError(f"No exported models under {root}; nothing to publish.")
     if not (root / "registry.json").exists():
         write_registry_index(root)
+    from huggingface_hub import HfApi
+
     api = HfApi(token=token or os.getenv("HF_TOKEN"))
     api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
     info = api.upload_folder(
@@ -551,9 +551,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    from huggingface_hub.utils import disable_progress_bars
+    try:
+        from huggingface_hub.utils import disable_progress_bars
 
-    disable_progress_bars()  # one line per file per hourly run would flood the CI log
+        disable_progress_bars()  # one line per file per hourly run would flood the CI log
+    except ImportError:
+        pass
     args = parse_args(argv)
     return int(args.func(args))
 
