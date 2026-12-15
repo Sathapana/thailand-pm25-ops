@@ -1,0 +1,24 @@
+# Lean CPU-only Python 3.11 image for the PM2.5 FastAPI inference service
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PM25_CONFIG_DIR=/app/configs
+
+WORKDIR /app
+
+# libgomp1 is required at runtime by LightGBM on slim Debian images
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY configs ./configs
+
+RUN pip install --no-cache-dir .
+
+EXPOSE 8000
+
+CMD ["uvicorn", "pm25_ops.serving.api:app", "--host", "0.0.0.0", "--port", "8000"]

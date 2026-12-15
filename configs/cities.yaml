@@ -1,0 +1,45 @@
+# Multi-city configuration for hourly PM2.5 forecasting
+# Level 1 active: Bangkok
+# Level 2 active: Bangkok, Chiang Mai
+# Level 3 fleet:  Khon Kaen, Hat Yai, Rayong
+
+cities:
+  bangkok:
+    name: Bangkok
+    latitude: 13.7563
+    longitude: 100.5018
+    timezone: Asia/Bangkok
+    level: 1
+    active: true
+
+  chiang_mai:
+    name: Chiang Mai
+    latitude: 18.7883
+    longitude: 98.9853
+    timezone: Asia/Bangkok
+    level: 2
+    active: true
+
+  khon_kaen:
+    name: Khon Kaen
+    latitude: 16.4322
+    longitude: 102.8236
+    timezone: Asia/Bangkok
+    level: 3
+    active: false
+
+  hat_yai:
+    name: Hat Yai
+    latitude: 7.0086
+    longitude: 100.4747
+    timezone: Asia/Bangkok
+    level: 3
+    active: false
+
+  rayong:
+    name: Rayong
+    latitude: 12.6814
+    longitude: 101.2816
+    timezone: Asia/Bangkok
+    level: 3
+    active: false

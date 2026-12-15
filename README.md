@@ -1,0 +1,174 @@
+# Bangkok & Multi-City Hourly PM2.5 Forecast & Drift Observability Ops
+
+CPU-only, zero-credit-card MLOps pipeline that forecasts hourly ambient $\text{PM}_{2.5}$ ($\mu\text{g/m}^3$) at **`+6h`** and **`+24h`** horizons across Thailand — starting with a reproducible **Level 1 Bangkok** vertical slice and designed to scale to **Chiang Mai** (Level 2) and a **5-city fleet** (Level 3).
+
+See [`framing-dossier.md`](./framing-dossier.md) for the complete technical framing, data compliance matrix, benchmark ladder, Golden Reference Events, and Level 1–3 ADRs.
+
+---
+
+## Architecture Overview (Level 1)
+
+```text
+Open-Meteo Air Quality (CAMS Global 0.4°) ──┐
+Open-Meteo Historical Forecast & Weather  ──┼──► Pandera Contracts ──► DuckDB + Parquet
+python-holidays ("TH", 100% offline)      ──┘            │
+                                                         ▼
+                                      Expanding-Window CV + Feature Pipeline
+                                    (Baselines, Ridge, LightGBM / CAMS-residual)
+                                                         │
+                                                         ▼
+                                       MLflow Tracking & Model Registry (:5000)
+                                                         │
+                                                         ▼
+                                        FastAPI + Uvicorn Inference API (:8000)
+```
+
+### Repository Structure
+
+- `configs/cities.yaml` — Multi-city coordinates (`bangkok` active in L1; `chiang_mai` L2-ready; `khon_kaen`, `hat_yai`, `rayong` L3 placeholders).
+- `configs/thresholds.yaml` — Thai PCD (`37.5` / `75.1` µg/m³), US EPA (`55.4` µg/m³), alert hysteresis (`2h` persistence / `6h` cooldown), and dual-gate drift thresholds (`1.25x` MAE, `SS_CAMS < 0` for `72h`).
+- `src/pm25_ops/` — Core Python package (`config.py`, `ingestion/`, `storage/`, `features/`, `modeling/`, `serving/`).
+- `docker/` — `Dockerfile.api` (lean CPU Python 3.11) and `docker-compose.yml` (`mlflow` + `api`).
+- `.github/workflows/ci.yml` — Automated lint (`ruff`), quota verification (`research/quota_check.py`), and `pytest` suite.
+- `research/` — Verified framing artifacts and quota assertions.
+
+---
+
+## Level 1 Day-1 Quickstart
+
+### 1. Verify Open-Meteo Quota Gate
+
+```bash
+python research/quota_check.py
+```
+
+### 2. Create Environment & Install Package
+
+```bash
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+cp .env.example .env
+```
+
+*(No API keys are required for Levels 1–2.)*
+
+### 3. Run Schema & Leakage Tests
+
+```bash
+pytest tests/test_schemas.py tests/test_leakage.py -v
+```
+
+### 4. Run One-Time Bangkok 2-Year Backfill (1 req/s Pacing)
+
+```bash
+python -m pm25_ops.ingestion.open_meteo --city bangkok --days 730 --pace-sec 1.0
+```
+
+### 5. Train & Benchmark Baselines + LightGBM in MLflow
+
+```bash
+mlflow ui --port 5000
+python -m pm25_ops.modeling.train --city bangkok --horizons 6 24
+```
+
+### 6. Replay Bangkok Golden Reference Events
+
+```bash
+pytest tests/test_golden_events.py -k bangkok -v
+```
+
+### 7. Launch Local Docker Stack & Verify API SLA
+
+```bash
+docker compose -f docker/docker-compose.yml up --build -d
+pytest tests/test_api.py -v
+```
+
+Target Level 1 gates:
+- `GET /health` returns HTTP `200` with active model/run metadata.
+- `POST /predict` passes schema validation with local `p95 < 250 ms`.
+- Winning `LightGBM` achieves `SS_CAMS > 0` and beats Persistence and 24h Seasonal Naive overall and on peak episodes (`> 37.5` and `> 55.4 µg/m³`).
+
+---
+
+## Level 2: Multi-City, Hourly Scoring & Live Dashboard
+
+Level 2 activates **Bangkok + Chiang Mai** (`0.96%` of the Open-Meteo daily cap), compares a global multi-city LightGBM model against per-city fleet models, automates hourly live scoring & delayed-actual reconciliation, and serves a public **Streamlit** observability dashboard.
+
+### 1. Multi-City Benchmark (Global vs. Per-City Fleet)
+
+```bash
+python -m pm25_ops.modeling.multicity --cities bangkok chiang_mai --horizons 6 24
+# Offline synthetic smoke test (no network required):
+python -m pm25_ops.modeling.multicity --cities bangkok chiang_mai --horizons 6 24 --synthetic-smoke
+```
+
+### 2. Automated Hourly Scoring, Reconciliation & Alert Episodes
+
+```bash
+python -m pm25_ops.scoring.hourly_job --cities bangkok chiang_mai --horizons 6 24
+# Offline synthetic smoke test writing Parquet ledgers to data/ledgers/:
+python -m pm25_ops.scoring.hourly_job --cities bangkok chiang_mai --synthetic-smoke
+```
+
+In production, `.github/workflows/hourly_score.yml` runs this job on an hourly cron (`15 * * * *`) and optionally syncs `data/ledgers/` to a free Hugging Face Dataset repo (`HF_DATASET_REPO`).
+
+### 3. Local Streamlit Dashboard & Docker Compose
+
+```bash
+pip install -e ".[dev,dashboard]"
+streamlit run app/dashboard.py
+# Or launch MLflow (:5000) + FastAPI (:8000) + Streamlit (:8501) together:
+docker compose -f docker/docker-compose.yml up --build -d
+```
+
+### 4. Opt-In Local-Only Observability (Prometheus + Grafana)
+
+```bash
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.observability.yml up -d
+```
+
+- **Prometheus** (`Apache-2.0`, `http://localhost:9090`) scrapes `api:8000/metrics` every `15s`.
+- **Grafana** (`AGPL-3.0-only`, `http://localhost:3000`) is strictly isolated to this local-only opt-in compose file and excluded from public deployment.
+
+### 5. Zero-CC Hugging Face Spaces Deployment (Docker SDK)
+
+Deploy `docker/Dockerfile.space` (Python 3.11-slim, non-root `uid=1000`, port `7860`) to a free **Hugging Face Space (Docker SDK)**. Optionally set `HF_DATASET_REPO=<org>/<dataset>` in Space variables to hydrate live Parquet ledgers on boot; when `data/ledgers/` is empty on cold boot, the dashboard falls back cleanly to **Demo Mode**.
+
+---
+
+## Level 3: Drift Observability, Conformal Intervals & Continuous Training
+
+Level 3 closes the MLOps loop with **dual-gate drift monitoring**, **80%/90% conformal prediction intervals**, automated **Continuous Training (CT)** with **MLflow Model Registry** promotion/rollback, and optional ground-station calibration.
+
+### 1. Dual-Gate Drift & Evidently Reporting (`pm25_ops.monitoring.drift`)
+
+```bash
+pip install -e ".[dev,dashboard,monitoring]"
+python -m pm25_ops.monitoring.drift --ledger-dir data/ledgers --output-dir data/reports
+# Offline synthetic smoke test (generates data/reports/drift_status.json & evidently_report.html):
+python -m pm25_ops.monitoring.drift --ledger-dir data/ledgers --output-dir data/reports --synthetic-smoke
+```
+
+- **Dual-Gate Invariant**: Raw covariate PSI/Wasserstein shifts alone (e.g., Typhoon Yagi rain washout) emit an **Informational Regime Shift — No Retrain** badge. Automated retraining triggers only on **true model degradation**: `7-day rolling MAE > 1.25x` validation baseline **OR** `SS_CAMS < 0` for `72` consecutive hours.
+- **Dashboard Integration**: `app/dashboard.py` organizes live observability into three tabs — **Live Forecast vs Actual** (with shaded **80% & 90% Conformal Prediction Interval bands**), **Drift & Dual-Gate** (Dual-Gate badge, covariate PSI, regime-stratified residuals, and embedded `evidently_report.html`), and **Alerts & HITL Log** (active episodes + DuckDB-backed operator incident qualification log via `pm25_ops.monitoring.hitl`).
+
+### 2. Conformal Intervals & Continuous Training (`pm25_ops.modeling.continuous_train`)
+
+```bash
+python -m pm25_ops.modeling.continuous_train --cities bangkok chiang_mai --horizons 6 24
+# Force an offline synthetic smoke retrain + conformal calibration + registry promotion:
+python -m pm25_ops.modeling.continuous_train --cities bangkok chiang_mai --horizons 6 24 --force --synthetic-smoke
+```
+
+- **Uncertainty Calibration (`pm25_ops.modeling.conformal`)**: Computes distribution-free non-negative `80%` (`pred_lower_80`/`pred_upper_80`) and `90%` (`pred_lower_90`/`pred_upper_90`) split conformal bounds plus `EnbPI`/`ACI` online adaptive conformal updates.
+- **MLflow Model Registry Promotion & Rollback (`pm25_ops.modeling.registry`)**: Registers each retrained candidate under alias `Challenger`, validates against Golden Reference Events and `SS_CAMS > 0` / MAE gates, promotes to `Champion` (preserving the prior model as `PreviousChampion`), and supports instant one-call rollback via `rollback_to_previous_champion()`.
+- **Scheduled CT Workflow**: `.github/workflows/continuous_train.yml` runs a daily drift-gate check (`30 2 * * *`), a monthly safe refresh (`0 3 1 * *`), and manual `workflow_dispatch` (`force_retrain`).
+
+### 3. Optional Ground-Truth Calibration (OpenAQ v3 / Air4Thai)
+
+`pm25_ops.ingestion.openaq_air4thai` provides non-blocking station calibration clients for:
+- **OpenAQ API v3** (`OPENAQ_API_KEY` via `X-API-Key`, rate-limit header awareness, plus keyless `s3://openaq-data-archive/` bulk archive URIs).
+- **Air4Thai PCD Thailand** (keyless live snapshot with automatic `-1 -> NaN` missing-value sentinel coercion and resilient timeout/TLS handling).

@@ -1,0 +1,14 @@
+# PM2.5 health thresholds, alert hysteresis, and dual-gate drift controls
+
+health_thresholds_ugm3:
+  thai_pcd_orange: 37.5   # Thai PCD 24h legal limit / Thai AQI 100 (effective June 2023)
+  thai_pcd_red: 75.1      # Thai PCD Red "Health Impact" onset
+  us_epa_unhealthy: 55.4  # US EPA 2024 Red "Unhealthy" onset (>= 55.5 ug/m3)
+
+alert_hysteresis:
+  persistence_hours: 2    # Minimum consecutive hours above threshold before alerting
+  cooldown_hours: 6       # Minimum quiet window before re-alerting the same episode
+
+drift_gates:
+  mae_ratio_threshold: 1.25      # 7-day rolling live MAE > 1.25x validation baseline
+  ss_cams_negative_hours: 72     # SS_CAMS < 0 for 72 consecutive hours
