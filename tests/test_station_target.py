@@ -373,3 +373,14 @@ def test_hourly_job_synthetic_scores_against_station_target(tmp_path: Path) -> N
     assert not rec.empty
     assert set(rec["actual_source"]) == {"air4thai"}
     assert (tmp_path / "ledgers" / "station_target.parquet").exists()
+
+
+def test_station_fetch_window_uses_bangkok_calendar_days() -> None:
+    """Air4Thai reads dates as Bangkok days; 18:40 UTC is already the next day there."""
+    from datetime import date
+
+    from pm25_ops.ingestion.stations import station_fetch_window
+
+    assert station_fetch_window(pd.Timestamp("2026-12-15T18:40Z"), 10) == (date(2026, 12, 6), date(2026, 12, 16))
+    assert station_fetch_window(pd.Timestamp("2026-12-15T10:00Z"), 10) == (date(2026, 12, 5), date(2026, 12, 15))
+    assert station_fetch_window(pd.Timestamp("2026-12-15T17:00"), 1) == (date(2026, 12, 15), date(2026, 12, 16))

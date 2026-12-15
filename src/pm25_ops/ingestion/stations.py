@@ -23,7 +23,7 @@ from __future__ import annotations
 import argparse
 import logging
 from collections.abc import Sequence
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import numpy as np
@@ -51,6 +51,19 @@ def qc_station_rows(df: pd.DataFrame, *, max_valid_ugm3: float = 1000.0) -> pd.D
         logger.info("Station QC nulled %d implausible PM2.5 readings.", int(bad.sum()))
     out["pm2_5"] = vals.mask(bad, np.nan)
     return out
+
+
+def station_fetch_window(as_of_utc: pd.Timestamp | datetime, days: int) -> tuple[date, date]:
+    """Inclusive (start, end) dates to request from Air4Thai, in Asia/Bangkok local time.
+
+    Air4Thai reads ``sdate``/``edate`` as Bangkok calendar days. A UTC date would end the
+    window at 23:00 Bangkok of the previous day for the first seven Bangkok hours of
+    every day (17:00-23:59 UTC), so the newest readings would be up to 7 hours stale.
+    """
+    ts = pd.Timestamp(as_of_utc)
+    ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts
+    local = ts.tz_convert("Asia/Bangkok")
+    return (local - pd.Timedelta(days=int(days))).date(), local.date()
 
 
 def fetch_city_station_history(
@@ -216,8 +229,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_station_targets(args.stations_config)
     with DuckDBStore(args.db_path) as store:
         if args.command == "backfill":
-            end = datetime.now(UTC).date()
-            start = end - timedelta(days=int(args.days))
+            start, end = station_fetch_window(datetime.now(UTC), int(args.days))
             sources = STATION_SOURCES if args.source == "all" else (args.source,)
             rows = fetch_city_station_history(
                 city_id, start, end, station_config=cfg, sources=sources

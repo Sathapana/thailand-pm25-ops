@@ -38,7 +38,7 @@ from pm25_ops.ingestion.open_meteo import (
     load_city_coordinates,
 )
 from pm25_ops.ingestion.schemas import AirQualitySchema, PredictionSchema, WeatherSchema
-from pm25_ops.ingestion.stations import fetch_city_station_history
+from pm25_ops.ingestion.stations import fetch_city_station_history, station_fetch_window
 from pm25_ops.modeling.explain import (
     explain_fallback,
     explain_registry_model,
@@ -772,8 +772,7 @@ def run_hourly_job(
                     else:
                         station_rows = fetch_city_station_history(
                             city_id,
-                            (resolved_as_of - pd.Timedelta(days=station_history_days)).date(),
-                            resolved_as_of.date(),
+                            *station_fetch_window(resolved_as_of, station_history_days),
                             station_config=station_cfg,
                         )
                     total_station_upserted += store.upsert_station_pm25(station_rows)
