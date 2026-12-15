@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
+from datetime import date, timedelta
 from typing import Any
 
 import httpx
@@ -27,7 +29,163 @@ logger = logging.getLogger(__name__)
 
 OPENAQ_V3_BASE_URL: str = "https://api.openaq.org/v3"
 OPENAQ_V3_MAX_LIMIT: int = 1000
+OPENAQ_PM25_PARAMETER_ID: int = 2
+OPENAQ_ARCHIVE_HTTPS_BASE: str = "https://openaq-data-archive.s3.amazonaws.com"
 AIR4THAI_ENDPOINT_URL: str = "http://air4thai.pcd.go.th/services/getNewAQI_JSON.php"
+# Keyless hourly history endpoint. Verified 2026-12-15: accepts comma-separated
+# station IDs, returns local (Asia/Bangkok) "DATETIMEDATA" stamps, and only
+# retains roughly the last 75 days.
+AIR4THAI_HISTORY_URL: str = "http://air4thai.com/forweb/getHistoryData.php"
+AIR4THAI_HISTORY_MAX_CHUNK_DAYS: int = 31
+_AIR4THAI_STATION_ID_RE = re.compile(r"[A-Za-z0-9_]{1,16}")
+STATION_SOURCE_AIR4THAI: str = "air4thai"
+STATION_SOURCE_OPENAQ: str = "openaq_archive"
+
+
+def empty_station_pm25_df() -> pd.DataFrame:
+    """Return an empty long-format station PM2.5 frame with canonical dtypes."""
+    return pd.DataFrame(
+        {
+            "station_id": pd.Series(dtype="object"),
+            "source": pd.Series(dtype="object"),
+            "timestamp_utc": pd.Series(dtype="datetime64[ns, UTC]"),
+            "pm2_5": pd.Series(dtype="float64"),
+        }
+    )
+
+
+def _localize_bangkok(naive: pd.Series) -> pd.Series:
+    """Interpret naive local timestamps as Asia/Bangkok (UTC+7, no DST) and return UTC."""
+    ts = pd.to_datetime(naive, errors="coerce")
+    try:
+        return ts.dt.tz_localize("Asia/Bangkok").dt.tz_convert("UTC")
+    except Exception:  # pragma: no cover - Windows without tzdata
+        return (ts - pd.Timedelta(hours=7)).dt.tz_localize("UTC")
+
+
+def parse_air4thai_history(payload: dict[str, Any], *, param: str = "PM25") -> pd.DataFrame:
+    """Parse an Air4Thai ``getHistoryData.php`` payload into long station rows.
+
+    Missing sentinels (``-1``, ``None``, non-numeric strings) become ``NaN``.
+    """
+    stations = payload.get("stations") if isinstance(payload, dict) else None
+    if not isinstance(stations, list):
+        return empty_station_pm25_df()
+
+    frames: list[pd.DataFrame] = []
+    for st in stations:
+        if not isinstance(st, dict):
+            continue
+        records = st.get("data") or []
+        if not isinstance(records, list) or not records:
+            continue
+        df = pd.DataFrame.from_records([r for r in records if isinstance(r, dict)])
+        if "DATETIMEDATA" not in df.columns:
+            continue
+        values = df[param] if param in df.columns else pd.Series(np.nan, index=df.index)
+        frames.append(
+            pd.DataFrame(
+                {
+                    "station_id": str(st.get("stationID", "")).strip(),
+                    "source": STATION_SOURCE_AIR4THAI,
+                    "timestamp_utc": _localize_bangkok(df["DATETIMEDATA"]),
+                    "pm2_5": pd.to_numeric(values, errors="coerce"),
+                }
+            )
+        )
+
+    if not frames:
+        return empty_station_pm25_df()
+    out = pd.concat(frames, ignore_index=True)
+    out = out.dropna(subset=["timestamp_utc"])
+    out = out[out["station_id"] != ""]
+    out = coerce_air4thai_sentinel(out, columns=("pm2_5",))
+    out["timestamp_utc"] = pd.to_datetime(out["timestamp_utc"], utc=True)
+    return out.reset_index(drop=True)
+
+
+def parse_openaq_archive_csv(raw: bytes | str, *, location_id: int | str) -> pd.DataFrame:
+    """Parse one OpenAQ archive ``location-<id>-<yyyymmdd>.csv.gz`` file to PM2.5 rows.
+
+    Multiple PM2.5 sensors at one location are averaged per hour.
+    """
+    import gzip
+    import io
+
+    data = raw
+    if isinstance(data, bytes) and data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    text = data.decode("utf-8") if isinstance(data, bytes) else data
+    if not text.strip():
+        return empty_station_pm25_df()
+
+    df = pd.read_csv(io.StringIO(text))
+    required = {"datetime", "parameter", "value"}
+    if not required.issubset(df.columns):
+        return empty_station_pm25_df()
+    df = df[df["parameter"].astype(str).str.lower() == "pm25"]
+    if df.empty:
+        return empty_station_pm25_df()
+
+    out = pd.DataFrame(
+        {
+            "station_id": str(location_id),
+            "source": STATION_SOURCE_OPENAQ,
+            "timestamp_utc": pd.to_datetime(df["datetime"], utc=True, errors="coerce"),
+            "pm2_5": pd.to_numeric(df["value"], errors="coerce"),
+        }
+    ).dropna(subset=["timestamp_utc"])
+    out.loc[out["pm2_5"] < 0, "pm2_5"] = np.nan
+    out = (
+        out.groupby(["station_id", "source", "timestamp_utc"], as_index=False)["pm2_5"]
+        .mean()
+    )
+    out["timestamp_utc"] = pd.to_datetime(out["timestamp_utc"], utc=True)
+    return out
+
+
+def fetch_openaq_archive_pm25(
+    location_id: int | str,
+    start_date: date,
+    end_date: date,
+    *,
+    client: httpx.Client | None = None,
+    timeout_sec: float = 30.0,
+) -> pd.DataFrame:
+    """Download daily OpenAQ archive files over keyless HTTPS and return PM2.5 rows.
+
+    Days with no file (HTTP 403/404) are skipped; the archive has gaps.
+    """
+    if end_date < start_date:
+        raise ValueError("end_date must be >= start_date")
+    owns = client is None
+    http = client or httpx.Client(timeout=timeout_sec, follow_redirects=True)
+    frames: list[pd.DataFrame] = []
+    try:
+        day = start_date
+        while day <= end_date:
+            key = (
+                f"records/csv.gz/locationid={location_id}/year={day.year}/"
+                f"month={day.month:02d}/location-{location_id}-{day:%Y%m%d}.csv.gz"
+            )
+            try:
+                resp = http.get(f"{OPENAQ_ARCHIVE_HTTPS_BASE}/{key}")
+                if resp.status_code in (403, 404):
+                    day += timedelta(days=1)
+                    continue
+                resp.raise_for_status()
+                frames.append(parse_openaq_archive_csv(resp.content, location_id=location_id))
+            except httpx.HTTPError as exc:
+                logger.warning("OpenAQ archive fetch failed for %s: %s", key, exc)
+            day += timedelta(days=1)
+    finally:
+        if owns:
+            http.close()
+
+    frames = [f for f in frames if not f.empty]
+    if not frames:
+        return empty_station_pm25_df()
+    return pd.concat(frames, ignore_index=True)
 
 
 @dataclass(frozen=True)
@@ -143,6 +301,54 @@ class OpenAQv3Client:
         )
         self.last_rate_limit = info
         return info
+
+    def find_pm25_locations(
+        self,
+        latitude: float,
+        longitude: float,
+        *,
+        radius_m: int = 10_000,
+        limit: int = 50,
+    ) -> pd.DataFrame:
+        """List OpenAQ v3 locations measuring PM2.5 within ``radius_m`` (requires API key).
+
+        Used once per city to map Air4Thai monitors to OpenAQ location IDs for
+        the keyless multi-year archive backfill.
+        """
+        if not self.api_key:
+            raise ValueError("OPENAQ_API_KEY is not set; location discovery needs a free key.")
+        response = self._client.get(
+            f"{self.base_url}/locations",
+            headers=self._headers(),
+            params={
+                "coordinates": f"{latitude:.5f},{longitude:.5f}",
+                "radius": int(min(max(radius_m, 1), 25_000)),
+                "parameters_id": OPENAQ_PM25_PARAMETER_ID,
+                "limit": int(min(max(limit, 1), OPENAQ_V3_MAX_LIMIT)),
+            },
+        )
+        self._record_rate_limit(response.headers)
+        response.raise_for_status()
+        results = response.json().get("results", [])
+        rows = []
+        for item in results if isinstance(results, list) else []:
+            if not isinstance(item, dict):
+                continue
+            coords = item.get("coordinates") or {}
+            provider = item.get("provider") or {}
+            rows.append(
+                {
+                    "location_id": item.get("id"),
+                    "name": item.get("name"),
+                    "provider": provider.get("name") if isinstance(provider, dict) else provider,
+                    "latitude": coords.get("latitude"),
+                    "longitude": coords.get("longitude"),
+                    "distance_m": item.get("distance"),
+                    "datetime_first": (item.get("datetimeFirst") or {}).get("utc"),
+                    "datetime_last": (item.get("datetimeLast") or {}).get("utc"),
+                }
+            )
+        return pd.DataFrame(rows)
 
     def fetch_latest_measurements(
         self,
@@ -284,7 +490,13 @@ class Air4ThaiClient:
         *,
         non_blocking: bool = True,
     ) -> pd.DataFrame:
-        """Fetch current Air4Thai station readings and coerce ``-1`` sentinels to ``NaN``."""
+        """Fetch current Air4Thai station readings and coerce ``-1`` sentinels to ``NaN``.
+
+        Note: the snapshot's ``AQILast.PM25`` (returned here as ``pm2_5``) is the
+        24-hour mean ending at the stamped hour (the Thai AQI basis), not an hourly
+        value. Verified 2026-12-15 against ``fetch_history``. Use ``fetch_history``
+        for the hourly forecast target.
+        """
         try:
             payload = self._get_json()
         except (httpx.HTTPError, ValueError) as exc:
@@ -346,14 +558,115 @@ class Air4ThaiClient:
         )
         return df
 
+    def fetch_history(
+        self,
+        station_ids: list[str] | tuple[str, ...],
+        start_date: date,
+        end_date: date,
+        *,
+        history_url: str = AIR4THAI_HISTORY_URL,
+        non_blocking: bool = True,
+    ) -> pd.DataFrame:
+        """Fetch hourly PM2.5 history for Air4Thai stations (keyless, ~75-day retention).
+
+        One request per station per chunk of at most ``AIR4THAI_HISTORY_MAX_CHUNK_DAYS``
+        days: the server does not URL-decode ``%2C``, so comma-joined IDs fail, and it
+        builds SQL from the raw ID, so IDs must be plain alphanumerics. Timestamps are
+        converted from Asia/Bangkok to UTC.
+        """
+        ids = [str(s).strip() for s in station_ids if str(s).strip()]
+        invalid = [s for s in ids if not _AIR4THAI_STATION_ID_RE.fullmatch(s)]
+        if invalid:
+            raise ValueError(f"Invalid Air4Thai station IDs (expected alphanumerics): {invalid}")
+        if not ids or end_date < start_date:
+            return empty_station_pm25_df()
+
+        frames: list[pd.DataFrame] = []
+        fallback_client: httpx.Client | None = None
+
+        def _get(params: dict[str, str]) -> httpx.Response:
+            # The history host 301-redirects to HTTPS and serves an incomplete chain
+            # (Let's Encrypt YR1 leaf with Sectigo intermediates), which OpenSSL/certifi
+            # reject while Windows patches it via AIA. Same policy as the snapshot
+            # client: read-only public data, no credentials, retry once unverified.
+            nonlocal fallback_client
+            if fallback_client is not None:
+                return fallback_client.get(history_url, params=params, follow_redirects=True)
+            try:
+                return self._client.get(history_url, params=params, follow_redirects=True)
+            except httpx.ConnectError as exc:
+                if not (
+                    self.allow_tls_fallback
+                    and self._transport is None
+                    and "certificate" in str(exc).lower()
+                ):
+                    raise
+                logger.warning(
+                    "Air4Thai history TLS verification failed (%s); retrying with verify=False.",
+                    exc,
+                )
+                fallback_client = httpx.Client(timeout=self.timeout_sec, verify=False)
+                return fallback_client.get(history_url, params=params, follow_redirects=True)
+
+        try:
+            for station_id in ids:
+                chunk_start = start_date
+                while chunk_start <= end_date:
+                    chunk_end = min(
+                        end_date,
+                        chunk_start + timedelta(days=AIR4THAI_HISTORY_MAX_CHUNK_DAYS - 1),
+                    )
+                    params = {
+                        "stationID": station_id,
+                        "param": "PM25",
+                        "type": "hr",
+                        "sdate": chunk_start.isoformat(),
+                        "edate": chunk_end.isoformat(),
+                        "stime": "00",
+                        "etime": "23",
+                    }
+                    try:
+                        response = _get(params)
+                        response.raise_for_status()
+                        payload = response.json()
+                        if isinstance(payload, dict) and payload.get("result") != "OK":
+                            raise ValueError(f"Air4Thai returned error: {payload.get('error')!r}")
+                        frames.append(parse_air4thai_history(payload))
+                    except (httpx.HTTPError, ValueError) as exc:
+                        if not non_blocking:
+                            raise
+                        logger.warning(
+                            "Air4Thai history fetch failed for %s %s..%s (non-blocking): %s",
+                            station_id,
+                            chunk_start,
+                            chunk_end,
+                            str(exc)[:200],
+                        )
+                    chunk_start = chunk_end + timedelta(days=1)
+        finally:
+            if fallback_client is not None:
+                fallback_client.close()
+        frames = [f for f in frames if not f.empty]
+        if not frames:
+            return empty_station_pm25_df()
+        return pd.concat(frames, ignore_index=True)
+
 
 __all__ = [
     "OPENAQ_V3_BASE_URL",
     "OPENAQ_V3_MAX_LIMIT",
     "AIR4THAI_ENDPOINT_URL",
+    "AIR4THAI_HISTORY_URL",
+    "OPENAQ_ARCHIVE_HTTPS_BASE",
+    "STATION_SOURCE_AIR4THAI",
+    "STATION_SOURCE_OPENAQ",
     "RateLimitInfo",
     "build_openaq_s3_archive_uri",
     "coerce_air4thai_sentinel",
+    "empty_station_pm25_df",
+    "fetch_openaq_archive_pm25",
+    "parse_air4thai_history",
+    "parse_openaq_archive_csv",
     "OpenAQv3Client",
     "Air4ThaiClient",
 ]

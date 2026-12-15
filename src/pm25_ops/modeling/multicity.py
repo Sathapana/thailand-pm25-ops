@@ -31,6 +31,7 @@ from pm25_ops.features.pipeline import (
     TARGET_COL,
     build_features,
     get_feature_columns,
+    select_trainable_rows,
 )
 from pm25_ops.modeling.baselines import compute_metrics
 from pm25_ops.modeling.train import (
@@ -274,7 +275,7 @@ def benchmark_multicity_horizon(
         feat = build_features(
             city_raw_dfs[city_id], horizon_h=horizon_h, include_target=True
         )
-        feat = feat.dropna(subset=[TARGET_COL]).reset_index(drop=True)
+        feat = select_trainable_rows(feat)
         city_features[city_id] = _attach_city_metadata(
             feat,
             city_id=city_id,

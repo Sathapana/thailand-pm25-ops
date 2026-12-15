@@ -1,0 +1,54 @@
+# Ground-truth PM2.5 target stations per city.
+#
+# The forecast target is the hourly median PM2.5 across the listed Thai PCD
+# reference monitors (Air4Thai stationType "GROUND"), not the CAMS 0.4-degree
+# model value. CAMS stays in the pipeline as a covariate and as the skill-score
+# reference (SS_CAMS).
+#
+# Station IDs were selected from the live Air4Thai snapshot
+# (https://air4thai.pcd.go.th/services/getNewAQI_JSON.php) on 2026-12-15:
+# GROUND stations closest to each city's coordinates in configs/cities.yaml.
+# Bangkok Metropolitan Administration sensors ("bkp*" IDs, stationType "BKK")
+# and mobile units ("o*" IDs) are deliberately excluded.
+#
+# Air4Thai's keyless history API only retains roughly the last 75 days. For a
+# multi-year training history, add OpenAQ location IDs for the same monitors
+# (find them with `python -m pm25_ops.ingestion.stations discover-openaq`,
+# which needs a free OPENAQ_API_KEY) and backfill with `--source openaq`.
+
+aggregation: median
+min_stations: 1
+max_valid_ugm3: 1000.0
+
+cities:
+  bangkok:
+    air4thai:
+      - "02t"   # Bansomdejchaopraya Rajabhat University, Thon Buri (3.0 km)
+      - "52t"   # Thonburi Power Sub-Station (3.6 km)
+      - "50t"   # Chulalongkorn Hospital, Pathum Wan (4.8 km)
+      - "59t"   # Government Public Relations Dept., Phaya Thai (5.1 km)
+      - "54t"   # National Housing Authority Din Daeng (5.3 km)
+      - "12t"   # Nonsi Witthaya School, Yannawa (7.3 km)
+    openaq_location_ids: []
+
+  chiang_mai:
+    air4thai:
+      - "36t"   # Yupparaj Wittayalai School (0.6 km)
+      - "35t"   # City Hall, Chiang Mai (6.0 km)
+    openaq_location_ids: []
+
+  khon_kaen:
+    air4thai:
+      - "46t"   # Water Resources Regional Office (1.9 km)
+    openaq_location_ids: []
+
+  hat_yai:
+    air4thai:
+      - "44t"   # Hat Yai Municipality (1.7 km)
+    openaq_location_ids: []
+
+  rayong:
+    air4thai:
+      - "30t"   # Rayong Provincial Stadium (5.1 km)
+      - "74t"   # Government Complex, Rayong (11.3 km)
+    openaq_location_ids: []
