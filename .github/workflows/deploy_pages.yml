@@ -38,6 +38,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .
 
+      - name: Restore history from Hugging Face Dataset (read-only)
+        continue-on-error: true
+        env:
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+        run: |
+          python -m pm25_ops.storage.hf_history pull --db-path data/pm25_ops.duckdb
+
       - name: Score live Open-Meteo feeds & evaluate drift
         env:
           PM25_MODEL_REPO: ${{ vars.PM25_MODEL_REPO }}

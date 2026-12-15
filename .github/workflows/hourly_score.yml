@@ -37,6 +37,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .
 
+      - name: Restore history from Hugging Face Dataset
+        id: history_pull
+        # Public dataset: no token needed. If this fails, scoring still runs on a fresh
+        # database but the push step below is skipped.
+        continue-on-error: true
+        env:
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -m pm25_ops.storage.hf_history pull --db-path data/pm25_ops.duckdb
+
       - name: Run hourly scoring and delayed-actual reconciliation
         env:
           SYNTHETIC_SMOKE: ${{ github.event.inputs.synthetic_smoke || 'false' }}
@@ -68,27 +79,18 @@ jobs:
           path: data/ledgers/
           retention-days: 14
 
-      - name: Optional push of Parquet ledgers to Hugging Face Dataset repo
+      - name: Push history and ledgers to Hugging Face Dataset
+        # Only after a successful pull: pushing a database that missed the remote history
+        # would replace the current month's file with a smaller one.
+        if: steps.history_pull.outcome == 'success' && github.event.inputs.synthetic_smoke != 'true'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
         run: |
           if [ -z "$HF_TOKEN" ] || [ -z "$HF_DATASET_REPO" ]; then
-            echo "HF_TOKEN or HF_DATASET_REPO not configured; skipping Hugging Face Dataset sync."
+            echo "HF_TOKEN or HF_DATASET_REPO not configured; history is not persisted."
             exit 0
           fi
-          pip install --quiet huggingface_hub
-          python - <<'PY'
-          import os
-          from huggingface_hub import HfApi
-
-          api = HfApi(token=os.environ["HF_TOKEN"])
-          api.upload_folder(
-              folder_path="data/ledgers",
-              path_in_repo="ledgers",
-              repo_id=os.environ["HF_DATASET_REPO"],
-              repo_type="dataset",
-              commit_message="Hourly PM2.5 Parquet ledger sync",
-          )
-          print(f"Uploaded data/ledgers to HF Dataset {os.environ['HF_DATASET_REPO']}")
-          PY
+          python -m pm25_ops.storage.hf_history push \
+            --db-path data/pm25_ops.duckdb \
+            --ledger-dir data/ledgers

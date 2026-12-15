@@ -544,8 +544,15 @@ class DuckDBStore:
         df: pd.DataFrame,
         *,
         validate: bool = True,
+        keep_existing: bool = False,
     ) -> int:
-        """Validate and idempotently UPSERT forecast prediction records."""
+        """Validate and idempotently UPSERT forecast prediction records.
+
+        With ``keep_existing=True`` predictions are write-once: a row whose
+        ``(city_id, forecast_issue_time_utc, horizon_h)`` already has a prediction (from any
+        model) is skipped, so a forecast is never revised with data that arrived after it was
+        issued. Returns the number of rows written.
+        """
         if df.empty:
             return 0
         payload = df.copy()
@@ -582,6 +589,34 @@ class DuckDBStore:
             ],
             keep="last",
         )
+
+        if keep_existing and not stage.empty:
+            self.conn.register("_pred_keys", stage[["city_id", "forecast_issue_time_utc", "horizon_h"]])
+            try:
+                existing = self.conn.execute(
+                    """
+                    SELECT DISTINCT k.city_id, k.forecast_issue_time_utc, k.horizon_h
+                    FROM _pred_keys k
+                    JOIN predictions_hourly p
+                      ON p.city_id = k.city_id
+                     AND p.forecast_issue_time_utc = k.forecast_issue_time_utc
+                     AND p.horizon_h = k.horizon_h
+                    """
+                ).df()
+            finally:
+                self.conn.unregister("_pred_keys")
+            if not existing.empty:
+                existing["forecast_issue_time_utc"] = _ensure_utc_series(existing["forecast_issue_time_utc"])
+                keys = set(
+                    zip(existing["city_id"], existing["forecast_issue_time_utc"], existing["horizon_h"].astype(int), strict=True)
+                )
+                mask = [
+                    (c, t, int(h)) not in keys
+                    for c, t, h in zip(stage["city_id"], stage["forecast_issue_time_utc"], stage["horizon_h"], strict=True)
+                ]
+                stage = stage[mask]
+            if stage.empty:
+                return 0
 
         self.conn.register("_pred_stage", stage)
         try:

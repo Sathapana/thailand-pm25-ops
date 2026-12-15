@@ -121,7 +121,7 @@ python -m pm25_ops.scoring.hourly_job --cities bangkok chiang_mai --horizons 6 2
 python -m pm25_ops.scoring.hourly_job --cities bangkok chiang_mai --synthetic-smoke
 ```
 
-In production, `.github/workflows/hourly_score.yml` runs this job on an hourly cron (`15 * * * *`) and optionally syncs `data/ledgers/` to a free Hugging Face Dataset repo (`HF_DATASET_REPO`).
+In production, `.github/workflows/hourly_score.yml` runs this job on an hourly cron (`15 * * * *`). With `HF_DATASET_REPO` set, it restores the accumulated history from a free Hugging Face Dataset before scoring and writes history and `data/ledgers/` back afterwards (Level 3 §6).
 
 ### 3. Local Streamlit Dashboard & Docker Compose
 
@@ -307,6 +307,33 @@ python -m pm25_ops.scoring.hourly_job --model-repo <user>/thailand-pm25-models
   Predictions record the model as `ridge@2026-12-15+<revision>`.
 - Each pull is pinned to the commit sha the Hub reports and written to
   `artifacts/models/.registry_revision`.
-- **Not automated yet.** The CI runner starts with an empty database, so retraining still
-  runs on a machine with the backfilled data. Automating it needs persisted history
-  (e.g. a Hugging Face Dataset).
+- **Retrained weekly in CI** by `.github/workflows/retrain_champions.yml` (Mondays 03:00 UTC,
+  or run it by hand). It restores the history dataset (§6), rebuilds the per-city training
+  frames, trains and pushes. A city with under three weeks of ground truth is skipped, so its
+  published model stays in place.
+
+### 6. Persistent History in a Hugging Face Dataset (`pm25_ops.storage.hf_history`)
+
+GitHub Actions runners start with an empty disk. Without persisted history every hourly run
+began from a blank DuckDB. Ground truth never accumulated past Air4Thai's ~75-day window, CI
+had nothing to retrain on, and a re-run could re-issue an old forecast with data that arrived
+after it. The hourly workflow therefore:
+
+1. **pulls** `history/` from the dataset repo `HF_DATASET_REPO` into DuckDB (public repo, no
+   token). Rows are added with `INSERT OR IGNORE`, so a pull never overwrites fresher data;
+2. scores and reconciles as before. Forecasts are **write-once** per issue time: an hour that
+   was already scored keeps its original forecast;
+3. **pushes** the database back as `history/{table}/{YYYY-MM}.parquet`, plus the dashboard
+   `ledgers/` and a dataset card. This runs only after a successful pull. Monthly files are
+   byte-deterministic, so only the current month's files change each hour.
+
+```bash
+python -m pm25_ops.storage.hf_history pull --repo-id <user>/thailand-pm25-data
+python -m pm25_ops.storage.hf_history push --repo-id <user>/thailand-pm25-data --ledger-dir data/ledgers
+```
+
+`push` refuses a database that never pulled an existing history, because that would replace
+remote months with smaller ones. Tables: station PM2.5, CAMS air quality, weather, FIRMS
+hotspots and issued predictions. The dataset card lists row counts, coverage and source
+attribution. Pushing needs the `HF_TOKEN` repository secret (a write token); pulling and the
+Streamlit dashboard do not.
