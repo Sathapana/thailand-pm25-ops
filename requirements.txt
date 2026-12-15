@@ -1,0 +1,5 @@
+# Dependencies for Streamlit Community Cloud (share.streamlit.io)
+# Installs the local pm25_ops package alongside Streamlit + Plotly.
+streamlit>=1.38.0
+plotly>=5.24.0
+-e .

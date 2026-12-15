@@ -133,9 +133,22 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.observabili
 - **Prometheus** (`Apache-2.0`, `http://localhost:9090`) scrapes `api:8000/metrics` every `15s`.
 - **Grafana** (`AGPL-3.0-only`, `http://localhost:3000`) is strictly isolated to this local-only opt-in compose file and excluded from public deployment.
 
-### 5. Zero-CC Hugging Face Spaces Deployment (Docker SDK)
+### 5. Zero-CC Public Dashboard Deployment (2026 Policy-Compliant)
 
-Deploy `docker/Dockerfile.space` (Python 3.11-slim, non-root `uid=1000`, port `7860`) to a free **Hugging Face Space (Docker SDK)**. Optionally set `HF_DATASET_REPO=<org>/<dataset>` in Space variables to hydrate live Parquet ledgers on boot; when `data/ledgers/` is empty on cold boot, the dashboard falls back cleanly to **Demo Mode**.
+> **Policy Note (2026):** Hugging Face Spaces now requires a paid **PRO (\$9/mo)** subscription for `SDK: Docker` Spaces, while `SDK: Static` remains 100% free. `docker/Dockerfile.space` is retained for self-hosted Docker or PRO accounts, and two **100% free, zero-credit-card** deployment paths are built in:
+
+1. **Streamlit Community Cloud (Interactive Dashboard — Free, Zero CC)**:
+   - Push this repository to GitHub and deploy directly at [share.streamlit.io](https://share.streamlit.io/) with **Main file path** set to `app/dashboard.py`.
+   - Root `requirements.txt` and `.streamlit/config.toml` are preconfigured to install `pm25_ops`, `streamlit`, and `plotly` automatically.
+   - Optionally add `HF_DATASET_REPO = "<org>/<dataset>"` in Streamlit Cloud **App Settings -> Secrets** to hydrate live hourly Parquet ledgers synced by `.github/workflows/hourly_score.yml`.
+
+2. **GitHub Pages & Hugging Face `SDK: Static` (Always-On Static HTML — Free, Zero CC)**:
+   - Run the zero-dependency static builder locally or via `.github/workflows/deploy_pages.yml`:
+     ```bash
+     python -m app.build_static --ledger-dir data/ledgers --report-dir data/reports --output-dir site
+     ```
+   - Enable **Settings -> Pages -> Source: GitHub Actions** in your GitHub repo to publish `site/index.html` + `site/evidently_report.html` automatically every hour.
+   - Optionally set `HF_TOKEN` (secret) and `HF_STATIC_SPACE_REPO` (variable) to mirror `site/` (`sdk: static`) to a free Hugging Face Static Space.
 
 ---
 

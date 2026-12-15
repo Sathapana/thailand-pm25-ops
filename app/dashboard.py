@@ -674,6 +674,11 @@ def main() -> None:
     ledger_dir = os.getenv("PM25_LEDGER_DIR", str(DEFAULT_LEDGER_DIR))
     report_dir = os.getenv("PM25_REPORT_DIR", str(DEFAULT_REPORT_DIR))
     hf_repo = os.getenv("HF_DATASET_REPO")
+    if not hf_repo:
+        try:
+            hf_repo = st.secrets.get("HF_DATASET_REPO")
+        except Exception:
+            hf_repo = None
     data = load_ledger_data(ledger_dir, hf_dataset_repo=hf_repo)
     drift_data = load_drift_artifacts(report_dir)
 

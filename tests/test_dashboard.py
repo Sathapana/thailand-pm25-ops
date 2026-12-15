@@ -259,3 +259,41 @@ def test_pyproject_monitoring_optional_group() -> None:
     optional_deps = parsed["project"]["optional-dependencies"]
     assert "monitoring" in optional_deps
     assert any(dep.startswith("evidently") for dep in optional_deps["monitoring"])
+
+
+def test_build_static_site_and_free_deploy_configs(tmp_path: Path) -> None:
+    from app.build_static import build_static_site
+
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    (report_dir / "evidently_report.html").write_text(
+        "<html><body>Evidently Report</body></html>",
+        encoding="utf-8",
+    )
+    (report_dir / "drift_status.json").write_text(
+        json.dumps({"informational_regime_shift": True, "should_retrain": False}),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "site"
+    summary = build_static_site(
+        ledger_dir=tmp_path / "missing_ledgers",
+        report_dir=report_dir,
+        output_dir=out_dir,
+    )
+    assert summary["is_demo"] is True
+    assert summary["has_evidently"] is True
+    assert (out_dir / "index.html").exists()
+    assert (out_dir / "evidently_report.html").exists()
+    space_readme = (out_dir / "README.md").read_text(encoding="utf-8")
+    assert "sdk: static" in space_readme
+    assert "app_file: index.html" in space_readme
+
+    req_txt = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "streamlit" in req_txt
+    assert "-e ." in req_txt
+
+    pages_wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "deploy_pages.yml").read_text(encoding="utf-8")
+    )
+    assert "build-and-deploy" in pages_wf["jobs"]
