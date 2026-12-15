@@ -147,7 +147,10 @@ class _FakeHub:
                 from huggingface_hub.errors import RepositoryNotFoundError
 
                 if not hub.exists:
-                    raise RepositoryNotFoundError("missing", response=None)
+                    # Bypass __init__: its signature (response required or not) varies by version.
+                    err = RepositoryNotFoundError.__new__(RepositoryNotFoundError)
+                    Exception.__init__(err, "missing")
+                    raise err
                 return type("Info", (), {"sha": f"sha{len(hub.uploads)}"})()
 
             def list_repo_files(self, repo_id, repo_type=None):  # noqa: ANN001
