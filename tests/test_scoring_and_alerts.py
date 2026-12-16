@@ -163,6 +163,30 @@ class TestHourlyScoringJob:
         assert status["daily_quota_pct"] == pytest.approx(0.96)
         assert status["within_budget_gate"] is True
 
+    def test_quota_status_includes_aerosol_variables(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AQ variable weighting includes AEROSOL_VARIABLES, matching research/quota_check.py."""
+        import pm25_ops.scoring.hourly_job as hj
+
+        assert len(hj.AIR_QUALITY_VARIABLES) + len(hj.AEROSOL_VARIABLES) == 9
+        # Adding extra aerosol variables pushes AQ vars above the 10-var baseline (7 + 5 = 12 -> 1.2x).
+        monkeypatch.setattr(
+            hj,
+            "AEROSOL_VARIABLES",
+            ("aerosol_optical_depth", "dust", "extra_1", "extra_2", "extra_3"),
+        )
+        status = compute_quota_status(
+            cities=["bangkok", "chiang_mai"],
+            mode="live",
+            as_of_utc=pd.Timestamp("2025-01-24T12:00:00Z"),
+            weighted_calls_this_run=4.4,
+        )
+        # 2 cities * (1.2 AQ + 1.0 WX) = 4.4 calls/hour -> 105.6 calls/day
+        assert status["estimated_hourly_weighted_calls"] == pytest.approx(4.4)
+        assert status["estimated_daily_weighted_calls"] == pytest.approx(105.6)
+        assert status["daily_quota_pct"] == pytest.approx(1.056)
+
     def test_synthetic_smoke_end_to_end_and_idempotent(self, tmp_path: Path) -> None:
         duckdb_path = tmp_path / "pm25_ops.duckdb"
         ledger_dir = tmp_path / "ledgers"

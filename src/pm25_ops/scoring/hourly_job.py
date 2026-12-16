@@ -32,6 +32,7 @@ from pm25_ops.features.pipeline import (
 )
 from pm25_ops.ingestion.firms import FirmsClient
 from pm25_ops.ingestion.open_meteo import (
+    AEROSOL_VARIABLES,
     AIR_QUALITY_VARIABLES,
     WEATHER_VARIABLES,
     OpenMeteoClient,
@@ -119,7 +120,8 @@ def compute_quota_status(
     n_cities = len(cities)
     window_days = past_days + forecast_days
     day_factor = max(1.0, window_days / 14.0)
-    var_factor_aq = max(1.0, len(AIR_QUALITY_VARIABLES) / 10.0)
+    aq_var_count = len(AIR_QUALITY_VARIABLES) + len(AEROSOL_VARIABLES)
+    var_factor_aq = max(1.0, aq_var_count / 10.0)
     var_factor_wx = max(1.0, len(WEATHER_VARIABLES) / 10.0)
     calls_per_city_per_hour = day_factor * (var_factor_aq + var_factor_wx)
     estimated_hourly_calls = round(n_cities * calls_per_city_per_hour, 4)
@@ -769,7 +771,7 @@ def run_hourly_job(
                         forecast_days=2,
                         validate=True,
                     )
-                    # 4-day window (<= 14) and 7 vars (<= 10) -> 1.0 weighted call per endpoint
+                    # 4-day window (<= 14) and 9 AQ / 7 WX vars (<= 10) -> 1.0 weighted call per endpoint
                     weighted_calls_used += 2.0
                     cams_lookup = aq_full.set_index("timestamp_utc")["pm2_5"]
 

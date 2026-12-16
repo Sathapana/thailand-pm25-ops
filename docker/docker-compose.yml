@@ -20,6 +20,16 @@ services:
     volumes:
       - mlflow_runs:/app/mlruns
       - mlflow_artifacts:/app/mlartifacts
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     restart: unless-stopped
 
   api:
@@ -36,7 +46,8 @@ services:
     ports:
       - "8000:8000"
     depends_on:
-      - mlflow
+      mlflow:
+        condition: service_healthy
     volumes:
       - ../configs:/app/configs:ro
       - ../data:/app/data

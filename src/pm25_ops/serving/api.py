@@ -23,7 +23,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from pm25_ops.config import active_city_ids
+from pm25_ops.config import active_city_ids, load_thresholds
 from pm25_ops.features.fire import FIRE_FEATURE_COLUMNS
 from pm25_ops.features.pipeline import (
     CAMS_COMPOSITION_SOURCES,
@@ -108,23 +108,35 @@ ThaiPCDAQICategory = Literal[
 ]
 
 
+def _load_thai_pcd_boundaries() -> tuple[float, float]:
+    """Load Thai PCD Orange/Red boundaries from ``configs/thresholds.yaml`` with safe defaults."""
+    try:
+        cfg = load_thresholds()
+        return float(cfg.thai_pcd_orange), float(cfg.thai_pcd_red)
+    except Exception:  # pragma: no cover - defensive fallback if config missing
+        return 37.5, 75.1
+
+
+_THAI_PCD_ORANGE, _THAI_PCD_RED = _load_thai_pcd_boundaries()
+
+
 def classify_thai_pcd_aqi(pm2_5: float) -> ThaiPCDAQICategory:
     """Classify PM2.5 (ug/m3) into official Thai PCD AQI bands (effective June 2023).
 
-    Bands:
+    Bands (aligned with ``configs/thresholds.yaml`` and ``monitoring/alerts.py``):
     - <= 15.0: Very Good (Blue)
     - <= 25.0: Good (Green)
-    - <= 37.5: Moderate (Yellow)
-    - <= 75.0: Unhealthy for Sensitive Groups (Orange)
-    - > 75.0: Unhealthy (Red)
+    - <= 37.5 (thai_pcd_orange): Moderate (Yellow)
+    - < 75.1 (thai_pcd_red): Unhealthy for Sensitive Groups (Orange)
+    - >= 75.1 (thai_pcd_red): Unhealthy (Red)
     """
     if pm2_5 <= 15.0:
         return "Very Good"
     if pm2_5 <= 25.0:
         return "Good"
-    if pm2_5 <= 37.5:
+    if pm2_5 <= _THAI_PCD_ORANGE:
         return "Moderate"
-    if pm2_5 <= 75.0:
+    if pm2_5 < _THAI_PCD_RED:
         return "Unhealthy for Sensitive Groups"
     return "Unhealthy"
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,8 +16,6 @@ from pm25_ops.modeling.baselines import PersistenceBaseline
 from pm25_ops.modeling.hub_registry import ChampionResult, export_champion
 from pm25_ops.serving import api
 from pm25_ops.serving.api import ModelService, app, classify_thai_pcd_aqi
-
-client = TestClient(app)
 
 SAMPLE_FEATURES: dict[str, float] = {
     "pm2_5_lag_1h": 42.5,
@@ -30,7 +29,14 @@ SAMPLE_FEATURES: dict[str, float] = {
 }
 
 
-def test_health_endpoint_returns_required_metadata() -> None:
+@pytest.fixture
+def client() -> Iterator[TestClient]:
+    """Exercise FastAPI lifespan cleanly for every API test."""
+    with TestClient(app) as tc:
+        yield tc
+
+
+def test_health_endpoint_returns_required_metadata(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200
 
@@ -56,7 +62,9 @@ def test_health_endpoint_returns_required_metadata() -> None:
 
 
 @pytest.mark.parametrize("horizon_h", [6, 24])
-def test_predict_valid_horizons_schema_and_target_time(horizon_h: int) -> None:
+def test_predict_valid_horizons_schema_and_target_time(
+    client: TestClient, horizon_h: int
+) -> None:
     issue_time = datetime(2025, 1, 23, 6, 0, 0, tzinfo=UTC)
     payload = {
         "city_id": "bangkok",
@@ -87,7 +95,7 @@ def test_predict_valid_horizons_schema_and_target_time(horizon_h: int) -> None:
     assert isinstance(body["latency_ms"], (int, float)) and body["latency_ms"] >= 0.0
 
 
-def test_predict_rejects_invalid_horizon_with_422() -> None:
+def test_predict_rejects_invalid_horizon_with_422(client: TestClient) -> None:
     payload = {
         "city_id": "bangkok",
         "horizon_h": 12,
@@ -114,7 +122,9 @@ def test_predict_rejects_invalid_horizon_with_422() -> None:
         {"completely_unknown_key": 42.0},
     ],
 )
-def test_predict_rejects_invalid_features_with_422(bad_features: dict[str, float]) -> None:
+def test_predict_rejects_invalid_features_with_422(
+    client: TestClient, bad_features: dict[str, float]
+) -> None:
     payload = {
         "city_id": "bangkok",
         "horizon_h": 6,
@@ -125,7 +135,9 @@ def test_predict_rejects_invalid_features_with_422(bad_features: dict[str, float
 
 
 @pytest.mark.parametrize("bad_city", ["", "   ", "atlantis", "unknown_city"])
-def test_predict_rejects_unknown_or_empty_city_with_422(bad_city: str) -> None:
+def test_predict_rejects_unknown_or_empty_city_with_422(
+    client: TestClient, bad_city: str
+) -> None:
     payload = {
         "city_id": bad_city,
         "horizon_h": 6,
@@ -146,6 +158,7 @@ def test_predict_rejects_unknown_or_empty_city_with_422(bad_city: str) -> None:
         (37.5, "Moderate"),
         (37.6, "Unhealthy for Sensitive Groups"),
         (75.0, "Unhealthy for Sensitive Groups"),
+        (75.05, "Unhealthy for Sensitive Groups"),
         (75.1, "Unhealthy"),
     ],
 )
@@ -153,7 +166,7 @@ def test_thai_pcd_aqi_bands(pm2_5: float, expected_band: str) -> None:
     assert classify_thai_pcd_aqi(pm2_5) == expected_band
 
 
-def test_metrics_endpoint_exposes_prometheus_format() -> None:
+def test_metrics_endpoint_exposes_prometheus_format(client: TestClient) -> None:
     # Ensure at least one /health and one /predict call have been recorded.
     assert client.get("/health").status_code == 200
     assert (
@@ -174,7 +187,7 @@ def test_metrics_endpoint_exposes_prometheus_format() -> None:
     assert "pm25_api_predict_latency_ms_count" in text
 
 
-def test_predict_latency_sla_p95_under_250ms() -> None:
+def test_predict_latency_sla_p95_under_250ms(client: TestClient) -> None:
     """Run 50 sequential POST /predict calls and assert p95 < 250 ms local SLA."""
     latencies_ms: list[float] = []
     payload = {
@@ -199,6 +212,7 @@ def test_predict_latency_sla_p95_under_250ms() -> None:
 
 
 def test_predict_reports_fallback_provenance_when_mlflow_raises(
+    client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When MLflow inference fails and falls back, provenance must not lie about MLflow."""
@@ -225,7 +239,9 @@ def test_predict_reports_fallback_provenance_when_mlflow_raises(
 
 
 def test_predict_uses_per_city_horizon_registry_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ModelService loads and serves per-(city_id, horizon_h) RegistryModel artifacts."""
     meta = {
