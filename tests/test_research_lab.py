@@ -29,9 +29,12 @@ from research_lab.src_exp.eval_harness import (
 )
 from research_lab.src_exp.features_exp import add_experimental_features
 from research_lab.src_exp.gpu_models import (
+    REGIONAL_FEATURE_COLUMNS,
     CatBoostForecaster,
     PyTorchTimeSeriesForecaster,
+    RidgeResidualHybridForecaster,
     XGBoostForecaster,
+    add_causal_regional_features,
     build_gpu_experimental_specs,
     build_multicity_pooled_dataset,
     detect_gpu,
@@ -311,6 +314,8 @@ def test_models_exp_n_jobs_and_package_exports() -> None:
         "XGBoostForecaster",
         "CatBoostForecaster",
         "PyTorchTimeSeriesForecaster",
+        "RidgeResidualHybridForecaster",
+        "add_causal_regional_features",
         "build_gpu_experimental_specs",
         "build_multicity_pooled_dataset",
         "evaluate_multicity_pooled",
@@ -374,30 +379,41 @@ def test_detect_gpu_cpu_fallback_torch_and_nvidia_smi(
 def test_build_gpu_experimental_specs_optional_backends(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # No optional GPU backends installed -> empty list, never crashes
+    # No optional GPU backends installed -> only LightGBM hybrid when include_hybrid=True
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
-    assert build_gpu_experimental_specs(use_gpu=False) == []
+    assert [s.name for s in build_gpu_experimental_specs(use_gpu=False)] == [
+        "exp_ridge_lgbm_hybrid"
+    ]
+    assert build_gpu_experimental_specs(use_gpu=False, include_hybrid=False) == []
 
-    # All three mocked installed -> 3 specs with expected names and GPU/CPU notes
+    # All three mocked installed -> all 7 Round-2 specs with expected names and GPU/CPU notes
     monkeypatch.setattr(
         importlib.util,
         "find_spec",
         lambda name: object() if name in {"xgboost", "catboost", "torch"} else None,
     )
-    gpu_specs = build_gpu_experimental_specs(use_gpu=True, include_pytorch=True)
+    gpu_specs = build_gpu_experimental_specs(
+        use_gpu=True, include_pytorch=True, include_hybrid=True, has_cams=True
+    )
     assert [s.name for s in gpu_specs] == [
-        "exp_xgb_huber_gpu",
-        "exp_catboost_huber_gpu",
-        "exp_pytorch_resmlp_gpu",
+        "exp_ridge_lgbm_hybrid",
+        "exp_ridge_xgb_hybrid_gpu",
+        "exp_xgb_delta_gpu",
+        "exp_xgb_cams_resid_gpu",
+        "exp_ridge_catboost_hybrid_gpu",
+        "exp_catboost_delta_gpu",
+        "exp_pytorch_delta_gpu",
     ]
-    assert all("GPU" in s.notes for s in gpu_specs)
+    assert all("GPU" in s.notes for s in gpu_specs if s.name != "exp_ridge_lgbm_hybrid")
 
-    cpu_specs_no_torch = build_gpu_experimental_specs(use_gpu=False, include_pytorch=False)
-    assert [s.name for s in cpu_specs_no_torch] == [
-        "exp_xgb_huber_gpu",
-        "exp_catboost_huber_gpu",
+    cpu_specs_no_torch_no_cams = build_gpu_experimental_specs(
+        use_gpu=False, include_pytorch=False, include_hybrid=False, has_cams=False
+    )
+    assert [s.name for s in cpu_specs_no_torch_no_cams] == [
+        "exp_xgb_delta_gpu",
+        "exp_catboost_delta_gpu",
     ]
-    assert all("CPU" in s.notes for s in cpu_specs_no_torch)
+    assert all("CPU" in s.notes for s in cpu_specs_no_torch_no_cams)
 
 
 def test_gpu_forecasters_fallback_and_modes(
@@ -415,23 +431,40 @@ def test_gpu_forecasters_fallback_and_modes(
         },
     )
 
-    # Auto-detect CPU defaults
+    # Auto-detect CPU defaults (including Round-2 regularization & early stopping)
     xgb_cpu = XGBoostForecaster()
     assert xgb_cpu.use_gpu is False
     assert xgb_cpu.params["tree_method"] == "hist"
     assert xgb_cpu.params["device"] == "cpu"
     assert xgb_cpu.params["n_jobs"] == -1
     assert xgb_cpu.params["objective"] == "reg:pseudohubererror"
+    assert xgb_cpu.params["max_depth"] == 4
+    assert xgb_cpu.params["min_child_weight"] == 20
+    assert xgb_cpu.params["reg_alpha"] == 1.0
+    assert xgb_cpu.params["reg_lambda"] == 10.0
+    assert xgb_cpu.params["learning_rate"] == 0.03
+    assert xgb_cpu.params["n_estimators"] == 600
+    assert xgb_cpu.params["early_stopping_rounds"] == 30
 
     cb_cpu = CatBoostForecaster()
     assert cb_cpu.use_gpu is False
     assert cb_cpu.params["task_type"] == "CPU"
     assert cb_cpu.params["loss_function"] == "Huber:delta=5.0"
     assert cb_cpu.params["verbose"] == 0
+    assert cb_cpu.params["depth"] == 4
+    assert cb_cpu.params["l2_leaf_reg"] == 15.0
+    assert cb_cpu.params["learning_rate"] == 0.03
+    assert cb_cpu.params["iterations"] == 800
+    assert cb_cpu.params["early_stopping_rounds"] == 40
 
     pt_cpu = PyTorchTimeSeriesForecaster()
     assert pt_cpu.use_gpu is False
     assert pt_cpu.device_str == "cpu"
+    assert pt_cpu.hidden_dim == 64
+    assert pt_cpu.epochs == 60
+    assert pt_cpu.dropout == 0.2
+    assert pt_cpu.weight_decay == 1e-2
+    assert pt_cpu.patience == 8
 
     # Explicit GPU request sets GPU params
     assert XGBoostForecaster(use_gpu=True).params["device"] == "cuda"
@@ -472,15 +505,26 @@ def test_gpu_forecasters_fallback_and_modes(
     with pytest.raises(ImportError, match="PyTorch"):
         pt_cpu.fit(X_small, y_small)
 
-    # Mock xgboost & catboost to verify direct, cams_residual, and CUDA->CPU runtime fallback
+    # Mock xgboost & catboost to verify direct, cams_residual, persistence_delta,
+    # chronological early stopping, and CUDA->CPU runtime fallback
     class _FakeRegressor:
         def __init__(self, **kwargs: Any) -> None:
             self.kwargs = kwargs
             self.mean_ = 0.0
+            self.last_eval_set: Any = None
+            self.train_len_: int = 0
 
-        def fit(self, X: pd.DataFrame, y: np.ndarray) -> _FakeRegressor:
+        def fit(
+            self,
+            X: pd.DataFrame,
+            y: np.ndarray,
+            eval_set: Any = None,
+            **_: Any,
+        ) -> _FakeRegressor:
             if self.kwargs.get("device") == "cuda" or self.kwargs.get("task_type") == "GPU":
                 raise RuntimeError("CUDA driver version is insufficient for GPU device")
+            self.last_eval_set = eval_set
+            self.train_len_ = len(X)
             self.mean_ = float(np.mean(y))
             return self
 
@@ -498,11 +542,63 @@ def test_gpu_forecasters_fallback_and_modes(
     xgb_res.fit(X_small, y_small)
     assert xgb_res.use_gpu is False  # fell back cleanly to CPU
     assert xgb_res.device == "cpu"
+    assert xgb_res.model.last_eval_set is None  # len < 60 skips early stopping
     xgb_preds = xgb_res.predict(X_small)
     expected_resid = float(np.mean(y_small - X_small["cams_pm2_5_forecast"].to_numpy()))
     np.testing.assert_allclose(
         xgb_preds, np.clip(X_small["cams_pm2_5_forecast"].to_numpy() + expected_resid, 0.0, None)
     )
+
+    # persistence_delta mode reconstruction & non-negative clipping
+    xgb_delta = XGBoostForecaster(mode="persistence_delta", use_gpu=False)
+    xgb_delta.fit(X_small, y_small)
+    expected_delta = float(np.mean(y_small - X_small["pm2_5_current"].to_numpy()))
+    np.testing.assert_allclose(
+        xgb_delta.predict(X_small),
+        np.clip(X_small["pm2_5_current"].to_numpy() + expected_delta, 0.0, None),
+    )
+
+    # persistence_delta gracefully falls back to direct if pm2_5_current is missing or all-NaN
+    X_no_anchor = pd.DataFrame({"cams_pm2_5_forecast": [18.0, 28.0, 45.0, 48.0]})
+    xgb_delta_fb = XGBoostForecaster(mode="persistence_delta", use_gpu=False)
+    xgb_delta_fb.fit(X_no_anchor, y_small)
+    np.testing.assert_allclose(
+        xgb_delta_fb.predict(X_no_anchor), np.full(len(X_no_anchor), np.mean(y_small))
+    )
+
+    X_nan_anchor = pd.DataFrame(
+        {
+            "pm2_5_current": [np.nan, np.nan, np.nan, np.nan],
+            "cams_pm2_5_forecast": [18.0, 28.0, 45.0, 48.0],
+        }
+    )
+    cb_delta_fb = CatBoostForecaster(mode="persistence_delta", use_gpu=False)
+    cb_delta_fb.fit(X_nan_anchor, y_small)
+    np.testing.assert_allclose(
+        cb_delta_fb.predict(X_nan_anchor), np.full(len(X_nan_anchor), np.mean(y_small))
+    )
+
+    # Chronological in-fold early stopping activates when len(X) >= 60 (no shuffling)
+    n_long = 80
+    X_long = pd.DataFrame(
+        {
+            "timestamp_utc": pd.date_range("2025-01-01", periods=n_long, freq="h", tz="UTC"),
+            "pm2_5_current": np.arange(10.0, 10.0 + n_long, dtype=float),
+            "cams_pm2_5_forecast": np.arange(12.0, 12.0 + n_long, dtype=float),
+        }
+    )
+    y_long = X_long["pm2_5_current"].to_numpy() + 3.0
+    xgb_es = XGBoostForecaster(mode="persistence_delta", use_gpu=False)
+    xgb_es.fit(X_long, y_long)
+    assert xgb_es.model.last_eval_set is not None
+    eval_X, eval_y = xgb_es.model.last_eval_set[0]
+    assert xgb_es.model.train_len_ + len(eval_X) == n_long
+    assert len(eval_X) == n_long - int(n_long * 0.85)
+    # Tail slice must be strictly the chronologically largest pm2_5_current values (unshuffled)
+    assert float(eval_X["pm2_5_current"].min()) > float(
+        X_long["pm2_5_current"].iloc[xgb_es.model.train_len_ - 1]
+    )
+    np.testing.assert_allclose(eval_y, np.full(len(eval_X), 3.0))
 
     cb_dir = CatBoostForecaster(mode="direct", use_gpu=True)
     cb_dir.fit(X_small, y_small)
@@ -519,7 +615,7 @@ def test_build_multicity_pooled_dataset(tmp_path: Path) -> None:
     cnx.to_parquet(tmp_path / "chiang_mai.parquet", index=False)
     hkt.to_parquet(tmp_path / "phuket.parquet", index=False)
 
-    # Load all cities with one-hot indicators
+    # Load all cities with one-hot indicators and causal regional features (default)
     pooled_all = build_multicity_pooled_dataset(tmp_path)
     assert len(pooled_all) == 48 * 3
     assert set(pooled_all["city_id"]) == {"bangkok", "chiang_mai", "phuket"}
@@ -530,14 +626,27 @@ def test_build_multicity_pooled_dataset(tmp_path: Path) -> None:
         assert pd.api.types.is_numeric_dtype(pooled_all[col])
         assert set(pooled_all[col].unique()) == {0, 1}
         assert int(pooled_all[col].sum()) == 48
+    for reg_col in REGIONAL_FEATURE_COLUMNS:
+        assert reg_col in pooled_all.columns
 
-    # Filter subset of cities without one-hot columns
+    # Filter subset of cities without one-hot or regional columns
     pooled_sub = build_multicity_pooled_dataset(
-        tmp_path, cities=["bangkok", "chiang_mai"], add_city_onehot=False
+        tmp_path,
+        cities=["bangkok", "chiang_mai"],
+        add_city_onehot=False,
+        add_regional_features=False,
     )
     assert len(pooled_sub) == 48 * 2
     assert set(pooled_sub["city_id"]) == {"bangkok", "chiang_mai"}
     assert not any(c.startswith("city_is_") for c in pooled_sub.columns)
+    assert not any(c in pooled_sub.columns for c in REGIONAL_FEATURE_COLUMNS)
+
+    # Single-city load does not attach regional features (requires >= 2 cities)
+    pooled_single = build_multicity_pooled_dataset(
+        tmp_path, cities=["bangkok"], add_regional_features=True
+    )
+    assert len(pooled_single) == 48
+    assert not any(c in pooled_single.columns for c in REGIONAL_FEATURE_COLUMNS)
 
     with pytest.raises(FileNotFoundError):
         build_multicity_pooled_dataset(tmp_path, cities=["unknown_city"])
@@ -672,3 +781,204 @@ def test_evaluate_multicity_pooled_zero_leakage_and_drive_sync(
     saved_df = pd.read_csv(drive_lb)
     assert len(saved_df) == 2
     assert set(saved_df["experiment_group"]) == {"multicity_pooled_test"}
+
+
+def test_ridge_residual_hybrid_forecaster_lightgbm_and_mocked_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="backend"):
+        RidgeResidualHybridForecaster(backend="invalid")
+
+    unfitted = RidgeResidualHybridForecaster(backend="lightgbm")
+    with pytest.raises(RuntimeError, match="fitted"):
+        unfitted.predict(pd.DataFrame({"pm2_5_current": [10.0, 20.0]}))
+
+    from pm25_ops.features.pipeline import TARGET_COL, build_features, select_trainable_rows
+
+    raw = generate_synthetic_bangkok_data(n_hours=24 * 15, seed=77, city_id="bangkok")
+    feat = select_trainable_rows(build_features(raw, horizon_h=6, include_target=True))
+    train_df = feat.iloc[:220].reset_index(drop=True)
+    val_df = feat.iloc[220:260].reset_index(drop=True)
+
+    hybrid = RidgeResidualHybridForecaster(backend="lightgbm", ridge_alpha=10.0)
+    hybrid.fit(train_df, train_df[TARGET_COL])
+    preds = hybrid.predict(val_df)
+
+    assert preds.shape == (len(val_df),)
+    assert np.all(np.isfinite(preds))
+    assert np.all(preds >= 0.0)
+    assert 0.0 <= hybrid.shrinkage_weight_ <= 1.0
+    assert hybrid.shrinkage_weight_ in {0.0, 0.25, 0.5, 0.75, 1.0}
+    assert hybrid.best_iteration_ is not None and hybrid.best_iteration_ >= 1
+
+    # Small fold (len < 60) fits conservatively without raising
+    small_hybrid = RidgeResidualHybridForecaster(backend="lightgbm")
+    small_hybrid.fit(train_df.iloc[:30], train_df[TARGET_COL].iloc[:30])
+    small_preds = small_hybrid.predict(val_df.iloc[:10])
+    assert small_preds.shape == (10,)
+    assert np.all(np.isfinite(small_preds))
+    assert np.all(small_preds >= 0.0)
+
+    # Mocked xgboost backend with CUDA->CPU runtime fallback
+    class _FakeHybridXGB:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.best_iteration = 12
+            self.mean_ = 0.0
+
+        def fit(self, X: pd.DataFrame, y: np.ndarray, **_: Any) -> _FakeHybridXGB:
+            if self.kwargs.get("device") == "cuda":
+                raise RuntimeError("CUDA error: no kernel image available")
+            self.mean_ = float(np.mean(y))
+            return self
+
+        def predict(self, X: pd.DataFrame) -> np.ndarray:
+            return np.full(len(X), self.mean_, dtype=float)
+
+    monkeypatch.setitem(
+        sys.modules, "xgboost", types.SimpleNamespace(XGBRegressor=_FakeHybridXGB)
+    )
+    xgb_hybrid = RidgeResidualHybridForecaster(backend="xgboost", use_gpu=True)
+    xgb_hybrid.fit(train_df, train_df[TARGET_COL])
+    assert xgb_hybrid.use_gpu is False
+    xgb_preds = xgb_hybrid.predict(val_df)
+    assert np.all(np.isfinite(xgb_preds)) and np.all(xgb_preds >= 0.0)
+
+
+def test_add_causal_regional_features_strict_causality_loo_and_gaps() -> None:
+    # Hours 0..11, then a gap (missing 12..14), then 15..23
+    ts_part1 = pd.date_range("2025-02-01T00:00:00Z", periods=12, freq="h", tz="UTC")
+    ts_part2 = pd.date_range("2025-02-01T15:00:00Z", periods=9, freq="h", tz="UTC")
+    all_ts = ts_part1.append(ts_part2)
+
+    rows: list[dict[str, Any]] = []
+    for i, ts in enumerate(all_ts):
+        rows.append({"city_id": "bangkok", "timestamp_utc": ts, "pm2_5": 20.0 + i})
+        rows.append({"city_id": "chiang_mai", "timestamp_utc": ts, "pm2_5": 50.0 + 2.0 * i})
+        rows.append({"city_id": "chiang_rai", "timestamp_utc": ts, "pm2_5": 80.0 + 3.0 * i})
+        rows.append({"city_id": "phuket", "timestamp_utc": ts, "pm2_5": 10.0 + 0.5 * i})
+
+    base_df = pd.DataFrame(rows)
+    reg_a = add_causal_regional_features(base_df)
+
+    for col in REGIONAL_FEATURE_COLUMNS:
+        assert col in reg_a.columns
+
+    # 1. Exact leave-one-city-out math at timestamp index 8 (08:00Z)
+    t8 = all_ts[8]
+    bkk_t8 = reg_a[(reg_a["city_id"] == "bangkok") & (reg_a["timestamp_utc"] == t8)].iloc[0]
+    cm_v = 50.0 + 2.0 * 8
+    cr_v = 80.0 + 3.0 * 8
+    hkt_v = 10.0 + 0.5 * 8
+    bkk_v = 20.0 + 8
+    expected_mean = (cm_v + cr_v + hkt_v) / 3.0
+    assert bkk_t8["regional_pm25_mean_t"] == pytest.approx(expected_mean)
+    assert bkk_t8["regional_pm25_max_t"] == pytest.approx(cr_v)
+    assert bkk_t8["pm25_diff_vs_regional_t"] == pytest.approx(bkk_v - expected_mean)
+    assert bkk_t8["north_basin_pm25_t"] == pytest.approx((cm_v + cr_v) / 2.0)
+
+    # Exact t - 6h lag at 08:00Z (looks up 02:00Z = index 2)
+    cm_2 = 50.0 + 2.0 * 2
+    cr_2 = 80.0 + 3.0 * 2
+    hkt_2 = 10.0 + 0.5 * 2
+    expected_mean_2 = (cm_2 + cr_2 + hkt_2) / 3.0
+    assert bkk_t8["north_basin_pm25_lag6"] == pytest.approx((cm_2 + cr_2) / 2.0)
+    assert bkk_t8["regional_pm25_change_6h"] == pytest.approx(expected_mean - expected_mean_2)
+
+    # 2. Leave-one-city-out excludes self: mutating bangkok's pm2_5 at t8 must NOT alter
+    #    bangkok's regional_pm25_mean_t or regional_pm25_max_t at t8
+    self_mut = base_df.copy()
+    self_mut.loc[
+        (self_mut["city_id"] == "bangkok") & (self_mut["timestamp_utc"] == t8), "pm2_5"
+    ] = 999.0
+    reg_self_mut = add_causal_regional_features(self_mut)
+    bkk_t8_mut = reg_self_mut[
+        (reg_self_mut["city_id"] == "bangkok") & (reg_self_mut["timestamp_utc"] == t8)
+    ].iloc[0]
+    assert bkk_t8_mut["regional_pm25_mean_t"] == pytest.approx(bkk_t8["regional_pm25_mean_t"])
+    assert bkk_t8_mut["regional_pm25_max_t"] == pytest.approx(bkk_t8["regional_pm25_max_t"])
+
+    # 3. Time-indexed 6h lag respects gaps: 18:00Z - 6h = 12:00Z (missing!) -> NaN
+    t18 = pd.Timestamp("2025-02-01T18:00:00Z")
+    bkk_t18 = reg_a[(reg_a["city_id"] == "bangkok") & (reg_a["timestamp_utc"] == t18)].iloc[0]
+    assert np.isnan(bkk_t18["north_basin_pm25_lag6"])
+    assert np.isnan(bkk_t18["regional_pm25_change_6h"])
+
+    # 4. Strict causality: perturbing ALL cities strictly after cutoff T must NOT change t <= T
+    cutoff = all_ts[9]
+    future_mut = base_df.copy()
+    future_mut.loc[future_mut["timestamp_utc"] > cutoff, "pm2_5"] = 888.0
+    reg_b = add_causal_regional_features(future_mut)
+
+    mask_le = reg_a["timestamp_utc"] <= cutoff
+    pd.testing.assert_frame_equal(
+        reg_a.loc[mask_le, list(REGIONAL_FEATURE_COLUMNS)].reset_index(drop=True),
+        reg_b.loc[mask_le, list(REGIONAL_FEATURE_COLUMNS)].reset_index(drop=True),
+        check_exact=False,
+        rtol=0.0,
+        atol=0.0,
+    )
+
+
+def test_evaluate_multicity_pooled_with_regional_features_and_hybrid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PM25_DRIVE_ROOT", raising=False)
+    monkeypatch.setattr(drive_sync, "is_colab", lambda: False)
+
+    paths = setup_workspace(drive_subdir="pm25_pooled_v2", local_root=tmp_path)
+    bkk = generate_synthetic_bangkok_data(n_hours=24 * 25, seed=101, city_id="bangkok")
+    cnx = generate_synthetic_bangkok_data(n_hours=24 * 25, seed=102, city_id="chiang_mai")
+    cri = generate_synthetic_bangkok_data(n_hours=24 * 25, seed=103, city_id="chiang_rai")
+    bkk.to_parquet(paths.processed_dir / "bangkok.parquet", index=False)
+    cnx.to_parquet(paths.processed_dir / "chiang_mai.parquet", index=False)
+    cri.to_parquet(paths.processed_dir / "chiang_rai.parquet", index=False)
+
+    pooled_df = build_multicity_pooled_dataset(
+        paths.processed_dir, add_city_onehot=True, add_regional_features=True
+    )
+    for col in REGIONAL_FEATURE_COLUMNS:
+        assert col in pooled_df.columns
+
+    captured_cols: list[list[str]] = []
+
+    class _FeatureAuditHybrid(RidgeResidualHybridForecaster):
+        def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray) -> _FeatureAuditHybrid:
+            if self.feature_cols is not None:
+                captured_cols.append(list(self.feature_cols))
+            return super().fit(X, y)
+
+    specs = [
+        ExperimentSpec(
+            name="exp_ridge_lgbm_hybrid_pooled",
+            model_factory=lambda: _FeatureAuditHybrid(backend="lightgbm", ridge_alpha=10.0),
+            feature_fn=None,
+            notes="Pooled Ridge + LGBM residual hybrid with causal regional features",
+        )
+    ]
+
+    res = evaluate_multicity_pooled(
+        pooled_df,
+        target_city="bangkok",
+        horizon_h=6,
+        experiments=specs,
+        include_conformal=True,
+        paths=paths,
+        experiment_group="multicity_pooled_v2_test",
+    )
+
+    assert list(res.columns) == list(LEADERBOARD_COLUMNS)
+    assert len(res) == 1
+    assert np.isfinite(float(res["cv_mae"].iloc[0]))
+    assert np.isfinite(float(res["cv_rmse"].iloc[0]))
+    assert np.isfinite(float(res["delta_vs_prod_champion_mae"].iloc[0]))
+    cov = float(res["conformal_coverage_90"].iloc[0])
+    assert 0.0 <= cov <= 1.0
+
+    # Verify regional features AND city indicators were preserved and passed to the hybrid model
+    assert len(captured_cols) == 3
+    for cols in captured_cols:
+        for reg_col in REGIONAL_FEATURE_COLUMNS:
+            assert reg_col in cols
+        for cid in ("bangkok", "chiang_mai", "chiang_rai"):
+            assert f"city_is_{cid}" in cols

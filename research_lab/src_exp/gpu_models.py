@@ -27,7 +27,7 @@ from pm25_ops.features.pipeline import (
     build_features,
     get_feature_columns,
 )
-from pm25_ops.modeling.baselines import compute_metrics
+from pm25_ops.modeling.baselines import RidgeBaseline, compute_metrics
 from pm25_ops.modeling.train import (
     LightGBMForecaster,
     build_model_factories,
@@ -53,6 +53,18 @@ from .eval_harness import (
 logger = logging.getLogger(__name__)
 
 _CUDA_VERSION_RE = re.compile(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)*)")
+_SUPPORTED_MODES: frozenset[str] = frozenset({"direct", "cams_residual", "persistence_delta"})
+_HYBRID_BACKENDS: frozenset[str] = frozenset({"xgboost", "catboost", "lightgbm"})
+_NORTH_BASIN_CITIES: frozenset[str] = frozenset({"chiang_mai", "chiang_rai", "nan"})
+REGIONAL_FEATURE_COLUMNS: tuple[str, ...] = (
+    "regional_pm25_mean_t",
+    "regional_pm25_max_t",
+    "pm25_diff_vs_regional_t",
+    "north_basin_pm25_t",
+    "north_basin_pm25_lag6",
+    "regional_pm25_change_6h",
+)
+_REGIONAL_FEATURE_SET: frozenset[str] = frozenset(REGIONAL_FEATURE_COLUMNS)
 
 
 def detect_gpu() -> dict[str, Any]:
@@ -150,9 +162,11 @@ def _resolve_feature_columns(X: pd.DataFrame) -> list[str]:
         for col in X.columns:
             if col in cols or col in _NON_FEATURE_COLUMNS:
                 continue
-            if (col.startswith("exp_") or col.startswith("city_is_")) and pd.api.types.is_numeric_dtype(
-                X[col]
-            ):
+            if (
+                col.startswith("exp_")
+                or col.startswith("city_is_")
+                or col in _REGIONAL_FEATURE_SET
+            ) and pd.api.types.is_numeric_dtype(X[col]):
                 cols.append(col)
         return cols
 
@@ -174,6 +188,19 @@ def _is_gpu_runtime_error(exc: Exception) -> bool:
     return any(tok in msg for tok in ("cuda", "gpu", "device", "driver", "cublas", "cudnn"))
 
 
+def _has_valid_persistence_anchor(X: pd.DataFrame) -> bool:
+    if "pm2_5_current" not in X.columns:
+        return False
+    vals = pd.to_numeric(X["pm2_5_current"], errors="coerce").to_numpy(dtype=float)
+    return bool(np.any(np.isfinite(vals)))
+
+
+def _resolve_effective_mode(X: pd.DataFrame, mode: str) -> str:
+    if mode == "persistence_delta" and not _has_valid_persistence_anchor(X):
+        return "direct"
+    return mode
+
+
 def _compute_target_array(
     X: pd.DataFrame,
     y: pd.Series | np.ndarray,
@@ -184,6 +211,11 @@ def _compute_target_array(
         if CAMS_COL not in X.columns:
             raise KeyError(f"CAMS residual mode requires '{CAMS_COL}' column.")
         return y_arr - X[CAMS_COL].to_numpy(dtype=float)
+    if mode == "persistence_delta":
+        if not _has_valid_persistence_anchor(X):
+            return y_arr
+        anchor = pd.to_numeric(X["pm2_5_current"], errors="coerce").to_numpy(dtype=float)
+        return y_arr - anchor
     return y_arr
 
 
@@ -197,11 +229,57 @@ def _reconstruct_predictions(
         if CAMS_COL not in X.columns:
             raise KeyError(f"CAMS residual mode requires '{CAMS_COL}' column.")
         preds = X[CAMS_COL].to_numpy(dtype=float) + preds
+    elif mode == "persistence_delta":
+        if _has_valid_persistence_anchor(X):
+            anchor = pd.to_numeric(X["pm2_5_current"], errors="coerce").to_numpy(dtype=float)
+            preds = anchor + preds
     return np.clip(preds, 0.0, None)
 
 
+def _chronological_tail_split(
+    X: pd.DataFrame,
+    val_fraction: float = 0.15,
+    min_rows: int = 60,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return strictly chronological ``(train_idx, val_idx)`` without shuffling.
+
+    Returns ``(all_idx, empty_idx)`` when ``len(X) < min_rows`` or ``val_fraction``
+    is outside ``(0, 0.5)``. When a timestamp column is present and monotonically
+    non-decreasing (e.g., pooled multi-city frames), aligns the split boundary so
+    identical timestamps never straddle train and validation.
+    """
+    n = len(X)
+    all_idx = np.arange(n, dtype=int)
+    if n < min_rows or val_fraction <= 0.0 or val_fraction >= 0.5:
+        return all_idx, np.empty(0, dtype=int)
+
+    split_pos = max(1, min(n - 1, int(n * (1.0 - val_fraction))))
+
+    ts_col = (
+        "forecast_issue_time_utc"
+        if "forecast_issue_time_utc" in X.columns
+        else ("timestamp_utc" if "timestamp_utc" in X.columns else None)
+    )
+    if ts_col is not None:
+        ts_vals = pd.to_datetime(X[ts_col], utc=True).to_numpy()
+        if np.all(ts_vals[:-1] <= ts_vals[1:]) and ts_vals[split_pos - 1] == ts_vals[split_pos]:
+            boundary_ts = ts_vals[split_pos]
+            left = int(np.searchsorted(ts_vals, boundary_ts, side="left"))
+            right = int(np.searchsorted(ts_vals, boundary_ts, side="right"))
+            if left >= 10 and (n - left) >= 5:
+                split_pos = left
+            elif right >= 10 and (n - right) >= 5:
+                split_pos = right
+            else:
+                return all_idx, np.empty(0, dtype=int)
+
+    if split_pos < 10 or (n - split_pos) < 5:
+        return all_idx, np.empty(0, dtype=int)
+    return np.arange(0, split_pos, dtype=int), np.arange(split_pos, n, dtype=int)
+
+
 class XGBoostForecaster:
-    """XGBoost regressor supporting ``direct`` and ``cams_residual`` modes on GPU or CPU."""
+    """XGBoost regressor supporting ``direct``, ``cams_residual``, and ``persistence_delta`` modes."""
 
     def __init__(
         self,
@@ -209,22 +287,30 @@ class XGBoostForecaster:
         params: dict[str, Any] | None = None,
         use_gpu: bool | None = None,
         feature_cols: list[str] | None = None,
+        val_fraction: float = 0.15,
+        early_stopping_rounds: int | None = 30,
     ) -> None:
-        if mode not in {"direct", "cams_residual"}:
-            raise ValueError(f"mode must be 'direct' or 'cams_residual', got {mode!r}")
+        if mode not in _SUPPORTED_MODES:
+            raise ValueError(
+                f"mode must be one of {sorted(_SUPPORTED_MODES)}, got {mode!r}"
+            )
         self.mode = mode
+        self._effective_mode = mode
         self.use_gpu = bool(detect_gpu()["has_cuda"]) if use_gpu is None else bool(use_gpu)
         self.device = "cuda" if self.use_gpu else "cpu"
         self.name = f"xgb_{mode}"
         self.feature_cols = list(feature_cols) if feature_cols is not None else None
+        self.val_fraction = float(val_fraction)
 
         self.params: dict[str, Any] = {
             "objective": "reg:pseudohubererror",
             "huber_slope": 5.0,
-            "n_estimators": 300,
-            "learning_rate": 0.05,
-            "max_depth": 6,
-            "min_child_weight": 10,
+            "n_estimators": 600,
+            "learning_rate": 0.03,
+            "max_depth": 4,
+            "min_child_weight": 20,
+            "reg_alpha": 1.0,
+            "reg_lambda": 10.0,
             "subsample": 0.8,
             "colsample_bytree": 0.8,
             "tree_method": "hist",
@@ -232,11 +318,15 @@ class XGBoostForecaster:
             "random_state": 42,
             "verbosity": 0,
         }
+        if early_stopping_rounds is not None:
+            self.params["early_stopping_rounds"] = int(early_stopping_rounds)
         if not self.use_gpu:
             self.params["n_jobs"] = -1
         if params:
             self.params.update(params)
 
+        es_val = self.params.get("early_stopping_rounds")
+        self.early_stopping_rounds: int | None = int(es_val) if es_val is not None else None
         self.model: Any = None
 
     def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray) -> XGBoostForecaster:
@@ -250,13 +340,42 @@ class XGBoostForecaster:
         if self.feature_cols is None:
             self.feature_cols = _resolve_feature_columns(X)
 
-        X_mat = X[self.feature_cols].astype(float)
-        target = _compute_target_array(X, y, self.mode)
+        self._effective_mode = _resolve_effective_mode(X, self.mode)
+        target = _compute_target_array(X, y, self._effective_mode)
+        valid_mask = np.isfinite(target)
+        if not np.any(valid_mask):
+            raise ValueError("No finite target values available to fit XGBoostForecaster.")
+
+        X_valid = X.iloc[valid_mask]
+        X_mat = X_valid[self.feature_cols].astype(float)
+        target_valid = target[valid_mask]
+
+        tr_idx, va_idx = _chronological_tail_split(
+            X_valid, val_fraction=self.val_fraction, min_rows=60
+        )
+        es_rounds = self.params.get("early_stopping_rounds")
+        use_es = bool(va_idx.size > 0 and es_rounds is not None and int(es_rounds) > 0)
+
         fit_params = dict(self.params)
+        if use_es:
+            fit_params["early_stopping_rounds"] = int(es_rounds)
+            X_tr, y_tr = X_mat.iloc[tr_idx], target_valid[tr_idx]
+            X_va, y_va = X_mat.iloc[va_idx], target_valid[va_idx]
+        else:
+            fit_params.pop("early_stopping_rounds", None)
+            X_tr, y_tr = X_mat, target_valid
+            X_va, y_va = None, None
+
+        def _train_once(cfg: dict[str, Any]) -> Any:
+            mdl = xgb.XGBRegressor(**cfg)
+            if use_es and X_va is not None and y_va is not None:
+                mdl.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], verbose=False)
+            else:
+                mdl.fit(X_tr, y_tr)
+            return mdl
 
         try:
-            self.model = xgb.XGBRegressor(**fit_params)
-            self.model.fit(X_mat, target)
+            self.model = _train_once(fit_params)
         except Exception as exc:
             if fit_params.get("device") == "cuda" and _is_gpu_runtime_error(exc):
                 logger.warning(
@@ -268,8 +387,7 @@ class XGBoostForecaster:
                 fit_params["device"] = "cpu"
                 fit_params["n_jobs"] = -1
                 self.params.update({"device": "cpu", "n_jobs": -1})
-                self.model = xgb.XGBRegressor(**fit_params)
-                self.model.fit(X_mat, target)
+                self.model = _train_once(fit_params)
             else:
                 raise
         return self
@@ -279,11 +397,11 @@ class XGBoostForecaster:
             raise RuntimeError("XGBoostForecaster must be fitted before calling predict().")
         X_mat = X[self.feature_cols].astype(float)
         raw_pred = np.asarray(self.model.predict(X_mat), dtype=float)
-        return _reconstruct_predictions(X, raw_pred, self.mode)
+        return _reconstruct_predictions(X, raw_pred, self._effective_mode)
 
 
 class CatBoostForecaster:
-    """CatBoost regressor supporting ``direct`` and ``cams_residual`` modes on GPU or CPU."""
+    """CatBoost regressor supporting ``direct``, ``cams_residual``, and ``persistence_delta`` modes."""
 
     def __init__(
         self,
@@ -291,31 +409,41 @@ class CatBoostForecaster:
         params: dict[str, Any] | None = None,
         use_gpu: bool | None = None,
         feature_cols: list[str] | None = None,
+        val_fraction: float = 0.15,
+        early_stopping_rounds: int | None = 40,
     ) -> None:
-        if mode not in {"direct", "cams_residual"}:
-            raise ValueError(f"mode must be 'direct' or 'cams_residual', got {mode!r}")
+        if mode not in _SUPPORTED_MODES:
+            raise ValueError(
+                f"mode must be one of {sorted(_SUPPORTED_MODES)}, got {mode!r}"
+            )
         self.mode = mode
+        self._effective_mode = mode
         self.use_gpu = bool(detect_gpu()["has_cuda"]) if use_gpu is None else bool(use_gpu)
         self.task_type = "GPU" if self.use_gpu else "CPU"
         self.name = f"catboost_{mode}"
         self.feature_cols = list(feature_cols) if feature_cols is not None else None
+        self.val_fraction = float(val_fraction)
 
         self.params: dict[str, Any] = {
             "loss_function": "Huber:delta=5.0",
-            "iterations": 500,
-            "learning_rate": 0.05,
-            "depth": 6,
-            "l2_leaf_reg": 3.0,
+            "iterations": 800,
+            "learning_rate": 0.03,
+            "depth": 4,
+            "l2_leaf_reg": 15.0,
             "random_seed": 42,
             "task_type": self.task_type,
             "verbose": 0,
             "allow_writing_files": False,
         }
+        if early_stopping_rounds is not None:
+            self.params["early_stopping_rounds"] = int(early_stopping_rounds)
         if not self.use_gpu:
             self.params["thread_count"] = -1
         if params:
             self.params.update(params)
 
+        es_val = self.params.get("early_stopping_rounds")
+        self.early_stopping_rounds: int | None = int(es_val) if es_val is not None else None
         self.model: Any = None
 
     def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray) -> CatBoostForecaster:
@@ -329,13 +457,42 @@ class CatBoostForecaster:
         if self.feature_cols is None:
             self.feature_cols = _resolve_feature_columns(X)
 
-        X_mat = X[self.feature_cols].astype(float)
-        target = _compute_target_array(X, y, self.mode)
+        self._effective_mode = _resolve_effective_mode(X, self.mode)
+        target = _compute_target_array(X, y, self._effective_mode)
+        valid_mask = np.isfinite(target)
+        if not np.any(valid_mask):
+            raise ValueError("No finite target values available to fit CatBoostForecaster.")
+
+        X_valid = X.iloc[valid_mask]
+        X_mat = X_valid[self.feature_cols].astype(float)
+        target_valid = target[valid_mask]
+
+        tr_idx, va_idx = _chronological_tail_split(
+            X_valid, val_fraction=self.val_fraction, min_rows=60
+        )
+        es_rounds = self.params.get("early_stopping_rounds")
+        use_es = bool(va_idx.size > 0 and es_rounds is not None and int(es_rounds) > 0)
+
         fit_params = dict(self.params)
+        if use_es:
+            fit_params["early_stopping_rounds"] = int(es_rounds)
+            X_tr, y_tr = X_mat.iloc[tr_idx], target_valid[tr_idx]
+            X_va, y_va = X_mat.iloc[va_idx], target_valid[va_idx]
+        else:
+            fit_params.pop("early_stopping_rounds", None)
+            X_tr, y_tr = X_mat, target_valid
+            X_va, y_va = None, None
+
+        def _train_once(cfg: dict[str, Any]) -> Any:
+            mdl = CatBoostRegressor(**cfg)
+            if use_es and X_va is not None and y_va is not None:
+                mdl.fit(X_tr, y_tr, eval_set=(X_va, y_va), use_best_model=True)
+            else:
+                mdl.fit(X_tr, y_tr)
+            return mdl
 
         try:
-            self.model = CatBoostRegressor(**fit_params)
-            self.model.fit(X_mat, target)
+            self.model = _train_once(fit_params)
         except Exception as exc:
             if str(fit_params.get("task_type", "")).upper() == "GPU" and _is_gpu_runtime_error(exc):
                 logger.warning(
@@ -347,8 +504,7 @@ class CatBoostForecaster:
                 fit_params["task_type"] = "CPU"
                 fit_params["thread_count"] = -1
                 self.params.update({"task_type": "CPU", "thread_count": -1})
-                self.model = CatBoostRegressor(**fit_params)
-                self.model.fit(X_mat, target)
+                self.model = _train_once(fit_params)
             else:
                 raise
         return self
@@ -358,39 +514,50 @@ class CatBoostForecaster:
             raise RuntimeError("CatBoostForecaster must be fitted before calling predict().")
         X_mat = X[self.feature_cols].astype(float)
         raw_pred = np.asarray(self.model.predict(X_mat), dtype=float)
-        return _reconstruct_predictions(X, raw_pred, self.mode)
+        return _reconstruct_predictions(X, raw_pred, self._effective_mode)
 
 
 class PyTorchTimeSeriesForecaster:
-    """Residual MLP time-series regressor in PyTorch with leak-free fold preprocessing."""
+    """Residual MLP time-series regressor in PyTorch with leak-free chronological early stopping."""
 
     def __init__(
         self,
         mode: str = "direct",
-        hidden_dim: int = 128,
-        epochs: int = 40,
+        hidden_dim: int = 64,
+        epochs: int = 60,
         batch_size: int = 256,
         lr: float = 1e-3,
-        dropout: float = 0.15,
+        dropout: float = 0.2,
+        weight_decay: float = 1e-2,
+        val_fraction: float = 0.15,
+        patience: int = 8,
         use_gpu: bool | None = None,
         random_state: int = 42,
         feature_cols: list[str] | None = None,
     ) -> None:
-        if mode not in {"direct", "cams_residual"}:
-            raise ValueError(f"mode must be 'direct' or 'cams_residual', got {mode!r}")
+        if mode not in _SUPPORTED_MODES:
+            raise ValueError(
+                f"mode must be one of {sorted(_SUPPORTED_MODES)}, got {mode!r}"
+            )
         if hidden_dim < 1:
             raise ValueError(f"hidden_dim must be >= 1, got {hidden_dim}")
         if epochs < 1:
             raise ValueError(f"epochs must be >= 1, got {epochs}")
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if patience < 1:
+            raise ValueError(f"patience must be >= 1, got {patience}")
 
         self.mode = mode
+        self._effective_mode = mode
         self.hidden_dim = int(hidden_dim)
         self.epochs = int(epochs)
         self.batch_size = int(batch_size)
         self.lr = float(lr)
         self.dropout = float(dropout)
+        self.weight_decay = float(weight_decay)
+        self.val_fraction = float(val_fraction)
+        self.patience = int(patience)
         self.use_gpu = bool(detect_gpu()["has_cuda"]) if use_gpu is None else bool(use_gpu)
         self.device_str = "cuda" if self.use_gpu else "cpu"
         self.random_state = int(random_state)
@@ -401,6 +568,7 @@ class PyTorchTimeSeriesForecaster:
         self._scaler: StandardScaler | None = None
         self.model: Any = None
         self._device: Any = None
+        self.best_epoch_: int | None = None
 
     @staticmethod
     def _build_resmlp(in_features: int, hidden_dim: int, dropout: float) -> Any:
@@ -461,22 +629,38 @@ class PyTorchTimeSeriesForecaster:
         if self.feature_cols is None:
             self.feature_cols = _resolve_feature_columns(X)
 
-        raw_X = self._clean_feature_matrix(X)
-        target = _compute_target_array(X, y, self.mode)
+        self._effective_mode = _resolve_effective_mode(X, self.mode)
+        target = _compute_target_array(X, y, self._effective_mode)
         valid_mask = np.isfinite(target)
         if not np.any(valid_mask):
             raise ValueError("No finite target values available to fit PyTorchTimeSeriesForecaster.")
 
-        raw_X = raw_X[valid_mask]
-        target = target[valid_mask]
+        X_valid = X.iloc[valid_mask]
+        raw_X = self._clean_feature_matrix(X_valid)
+        target_valid = target[valid_mask]
 
-        # Fit median imputer + standard scaler strictly inside .fit() (zero fold leakage)
+        tr_idx, va_idx = _chronological_tail_split(
+            X_valid, val_fraction=self.val_fraction, min_rows=60
+        )
+        has_val = va_idx.size > 0
+
+        # Fit median imputer + standard scaler strictly on inner-train slice (zero leakage)
         self._imputer = SimpleImputer(strategy="median", keep_empty_features=True)
         self._scaler = StandardScaler()
-        X_imp = self._imputer.fit_transform(raw_X)
-        X_scaled = self._scaler.fit_transform(X_imp)
-        X_scaled = np.nan_to_num(X_scaled, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-        y_vec = target.astype(np.float32)
+        X_tr_imp = self._imputer.fit_transform(raw_X[tr_idx])
+        X_tr_scaled = self._scaler.fit_transform(X_tr_imp)
+        X_tr_scaled = np.nan_to_num(X_tr_scaled, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        y_tr_vec = target_valid[tr_idx].astype(np.float32)
+
+        X_va_scaled: np.ndarray | None = None
+        y_va_vec: np.ndarray | None = None
+        if has_val:
+            X_va_imp = self._imputer.transform(raw_X[va_idx])
+            X_va_scaled = self._scaler.transform(X_va_imp)
+            X_va_scaled = np.nan_to_num(X_va_scaled, nan=0.0, posinf=0.0, neginf=0.0).astype(
+                np.float32
+            )
+            y_va_vec = target_valid[va_idx].astype(np.float32)
 
         torch.manual_seed(self.random_state)
         use_cuda = bool(self.use_gpu and torch.cuda.is_available())
@@ -486,14 +670,14 @@ class PyTorchTimeSeriesForecaster:
         self._device = torch.device(self.device_str)
 
         model = self._build_resmlp(
-            in_features=X_scaled.shape[1],
+            in_features=X_tr_scaled.shape[1],
             hidden_dim=self.hidden_dim,
             dropout=self.dropout,
         ).to(self._device)
 
         dataset = TensorDataset(
-            torch.from_numpy(X_scaled),
-            torch.from_numpy(y_vec),
+            torch.from_numpy(X_tr_scaled),
+            torch.from_numpy(y_tr_vec),
         )
         eff_batch = max(1, min(self.batch_size, len(dataset)))
         generator = torch.Generator()
@@ -501,13 +685,23 @@ class PyTorchTimeSeriesForecaster:
         loader = DataLoader(dataset, batch_size=eff_batch, shuffle=True, generator=generator)
 
         criterion = nn.SmoothL1Loss(beta=5.0)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=1e-4)
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=self.lr, weight_decay=self.weight_decay
+        )
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=max(1, self.epochs)
         )
 
-        model.train()
-        for _ in range(self.epochs):
+        X_va_t = torch.from_numpy(X_va_scaled).to(self._device) if X_va_scaled is not None else None
+        y_va_t = torch.from_numpy(y_va_vec).to(self._device) if y_va_vec is not None else None
+
+        best_val_loss = float("inf")
+        best_state: dict[str, Any] | None = None
+        no_improve = 0
+        self.best_epoch_ = self.epochs
+
+        for epoch in range(1, self.epochs + 1):
+            model.train()
             for xb, yb in loader:
                 xb = xb.to(self._device)
                 yb = yb.to(self._device)
@@ -518,6 +712,27 @@ class PyTorchTimeSeriesForecaster:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                 optimizer.step()
             scheduler.step()
+
+            if has_val and X_va_t is not None and y_va_t is not None:
+                model.eval()
+                with torch.no_grad():
+                    val_preds = model(X_va_t)
+                    val_loss = float(criterion(val_preds, y_va_t).item())
+                if val_loss < best_val_loss - 1e-6:
+                    best_val_loss = val_loss
+                    best_state = {
+                        k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                    }
+                    self.best_epoch_ = epoch
+                    no_improve = 0
+                else:
+                    no_improve += 1
+                    if no_improve >= self.patience:
+                        break
+
+        if best_state is not None:
+            model.load_state_dict(best_state)
+            model.to(self._device)
 
         model.eval()
         self.model = model
@@ -556,55 +771,509 @@ class PyTorchTimeSeriesForecaster:
             if preds_chunks
             else np.empty(0, dtype=float)
         )
-        return _reconstruct_predictions(X, raw_pred, self.mode)
+        return _reconstruct_predictions(X, raw_pred, self._effective_mode)
+
+
+class RidgeResidualHybridForecaster:
+    """Two-stage Ridge + regularized GBDT residual hybrid with chronological shrinkage.
+
+    Combines linear extrapolation stability from ``RidgeBaseline`` with shallow
+    nonlinear GBDT residual corrections. On folds with ``len(X) >= 60``, an inner
+    chronological validation tail selects early-stopping iteration count and an
+    optimal shrinkage weight ``w in {0.0, 0.25, 0.5, 0.75, 1.0}`` minimizing MAE,
+    ensuring the hybrid never degrades Ridge on out-of-sample tails.
+    """
+
+    _SHRINKAGE_GRID: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+    def __init__(
+        self,
+        backend: str = "xgboost",
+        ridge_alpha: float = 10.0,
+        use_gpu: bool | None = None,
+        residual_params: dict[str, Any] | None = None,
+        val_fraction: float = 0.2,
+        feature_cols: list[str] | None = None,
+    ) -> None:
+        backend_norm = backend.strip().lower()
+        if backend_norm not in _HYBRID_BACKENDS:
+            raise ValueError(
+                f"backend must be one of {sorted(_HYBRID_BACKENDS)}, got {backend!r}"
+            )
+        self.backend = backend_norm
+        self.ridge_alpha = float(ridge_alpha)
+        self.use_gpu = bool(detect_gpu()["has_cuda"]) if use_gpu is None else bool(use_gpu)
+        self.residual_params = dict(residual_params) if residual_params else {}
+        self.val_fraction = float(val_fraction)
+        self.feature_cols = list(feature_cols) if feature_cols is not None else None
+        self.name = f"ridge_{self.backend}_hybrid"
+
+        self.ridge_model_: RidgeBaseline | None = None
+        self.residual_model_: Any = None
+        self.shrinkage_weight_: float = 0.0
+        self.best_iteration_: int | None = None
+
+    def _default_residual_params(self) -> dict[str, Any]:
+        if self.backend == "lightgbm":
+            cfg: dict[str, Any] = {
+                "objective": "huber",
+                "alpha": 5.0,
+                "n_estimators": 400,
+                "learning_rate": 0.03,
+                "num_leaves": 15,
+                "max_depth": 4,
+                "min_child_samples": 25,
+                "reg_alpha": 1.0,
+                "reg_lambda": 10.0,
+                "subsample": 0.8,
+                "colsample_bytree": 0.8,
+                "random_state": 42,
+                "n_jobs": -1,
+                "verbose": -1,
+            }
+        elif self.backend == "xgboost":
+            cfg = {
+                "objective": "reg:pseudohubererror",
+                "huber_slope": 5.0,
+                "n_estimators": 400,
+                "learning_rate": 0.03,
+                "max_depth": 3,
+                "min_child_weight": 25,
+                "reg_alpha": 1.0,
+                "reg_lambda": 15.0,
+                "subsample": 0.8,
+                "colsample_bytree": 0.8,
+                "tree_method": "hist",
+                "device": "cuda" if self.use_gpu else "cpu",
+                "random_state": 42,
+                "verbosity": 0,
+            }
+            if not self.use_gpu:
+                cfg["n_jobs"] = -1
+        else:  # catboost
+            cfg = {
+                "loss_function": "Huber:delta=5.0",
+                "iterations": 500,
+                "learning_rate": 0.03,
+                "depth": 4,
+                "l2_leaf_reg": 20.0,
+                "random_seed": 42,
+                "task_type": "GPU" if self.use_gpu else "CPU",
+                "verbose": 0,
+                "allow_writing_files": False,
+            }
+            if not self.use_gpu:
+                cfg["thread_count"] = -1
+
+        if self.residual_params:
+            cfg.update(self.residual_params)
+        return cfg
+
+    def _fit_residual_model(
+        self,
+        X_tr: pd.DataFrame,
+        r_tr: np.ndarray,
+        X_va: pd.DataFrame | None = None,
+        r_va: np.ndarray | None = None,
+        *,
+        fixed_n_trees: int | None = None,
+    ) -> tuple[Any, int]:
+        cfg = self._default_residual_params()
+        use_es = X_va is not None and r_va is not None and fixed_n_trees is None
+
+        if self.backend == "lightgbm":
+            import lightgbm as lgb
+
+            es_rounds = int(cfg.pop("early_stopping_rounds", 30))
+            if fixed_n_trees is not None:
+                cfg["n_estimators"] = max(1, int(fixed_n_trees))
+            mdl = lgb.LGBMRegressor(**cfg)
+            if use_es and X_va is not None and r_va is not None:
+                mdl.fit(
+                    X_tr,
+                    r_tr,
+                    eval_set=[(X_va, r_va)],
+                    callbacks=[lgb.early_stopping(es_rounds, verbose=False)],
+                )
+                raw_best = getattr(mdl, "best_iteration_", None)
+                best_n = (
+                    int(raw_best)
+                    if raw_best is not None and int(raw_best) > 0
+                    else int(cfg["n_estimators"])
+                )
+            else:
+                mdl.fit(X_tr, r_tr)
+                best_n = int(cfg["n_estimators"])
+            return mdl, max(1, best_n)
+
+        if self.backend == "xgboost":
+            try:
+                import xgboost as xgb  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise ImportError(
+                    "xgboost is required for RidgeResidualHybridForecaster(backend='xgboost')."
+                ) from exc
+
+            es_rounds = int(cfg.pop("early_stopping_rounds", 30))
+            if fixed_n_trees is not None:
+                cfg["n_estimators"] = max(1, int(fixed_n_trees))
+            elif use_es:
+                cfg["early_stopping_rounds"] = es_rounds
+
+            def _fit_xgb(params_dict: dict[str, Any]) -> Any:
+                mdl = xgb.XGBRegressor(**params_dict)
+                if use_es and X_va is not None and r_va is not None:
+                    mdl.fit(X_tr, r_tr, eval_set=[(X_va, r_va)], verbose=False)
+                else:
+                    mdl.fit(X_tr, r_tr)
+                return mdl
+
+            try:
+                mdl = _fit_xgb(cfg)
+            except Exception as exc:
+                if cfg.get("device") == "cuda" and _is_gpu_runtime_error(exc):
+                    logger.warning(
+                        "Hybrid XGBoost CUDA training failed (%s); falling back to CPU.",
+                        exc,
+                    )
+                    self.use_gpu = False
+                    cfg["device"] = "cpu"
+                    cfg["n_jobs"] = -1
+                    mdl = _fit_xgb(cfg)
+                else:
+                    raise
+
+            raw_best = getattr(mdl, "best_iteration", None)
+            if use_es and raw_best is not None and int(raw_best) >= 0:
+                best_n = int(raw_best) + 1
+            else:
+                best_n = int(cfg["n_estimators"])
+            return mdl, max(1, best_n)
+
+        # catboost
+        try:
+            from catboost import CatBoostRegressor  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "catboost is required for RidgeResidualHybridForecaster(backend='catboost')."
+            ) from exc
+
+        es_rounds = int(cfg.pop("early_stopping_rounds", 40))
+        if fixed_n_trees is not None:
+            cfg["iterations"] = max(1, int(fixed_n_trees))
+        elif use_es:
+            cfg["early_stopping_rounds"] = es_rounds
+
+        def _fit_cb(params_dict: dict[str, Any]) -> Any:
+            mdl = CatBoostRegressor(**params_dict)
+            if use_es and X_va is not None and r_va is not None:
+                mdl.fit(X_tr, r_tr, eval_set=(X_va, r_va), use_best_model=True)
+            else:
+                mdl.fit(X_tr, r_tr)
+            return mdl
+
+        try:
+            mdl = _fit_cb(cfg)
+        except Exception as exc:
+            if str(cfg.get("task_type", "")).upper() == "GPU" and _is_gpu_runtime_error(exc):
+                logger.warning(
+                    "Hybrid CatBoost GPU training failed (%s); falling back to CPU.",
+                    exc,
+                )
+                self.use_gpu = False
+                cfg["task_type"] = "CPU"
+                cfg["thread_count"] = -1
+                mdl = _fit_cb(cfg)
+            else:
+                raise
+
+        get_best = getattr(mdl, "get_best_iteration", None)
+        raw_best = get_best() if callable(get_best) else getattr(mdl, "best_iteration_", None)
+        if use_es and raw_best is not None and int(raw_best) >= 0:
+            best_n = int(raw_best) + 1
+        else:
+            best_n = int(cfg["iterations"])
+        return mdl, max(1, best_n)
+
+    def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray) -> RidgeResidualHybridForecaster:
+        if self.feature_cols is None:
+            self.feature_cols = _resolve_feature_columns(X)
+
+        y_arr = np.asarray(y, dtype=float)
+        valid_mask = np.isfinite(y_arr)
+        if not np.any(valid_mask):
+            raise ValueError("No finite target values available to fit RidgeResidualHybridForecaster.")
+
+        X_valid = X.iloc[valid_mask]
+        y_valid = y_arr[valid_mask]
+        X_mat = X_valid[self.feature_cols].astype(float)
+
+        tr_idx, va_idx = _chronological_tail_split(
+            X_valid, val_fraction=self.val_fraction, min_rows=60
+        )
+
+        if va_idx.size > 0:
+            X_tr_df, X_va_df = X_valid.iloc[tr_idx], X_valid.iloc[va_idx]
+            y_tr, y_va = y_valid[tr_idx], y_valid[va_idx]
+            X_tr_mat, X_va_mat = X_mat.iloc[tr_idx], X_mat.iloc[va_idx]
+
+            inner_ridge = RidgeBaseline(
+                alpha=self.ridge_alpha, feature_cols=self.feature_cols
+            ).fit(X_tr_df, y_tr)
+            ridge_pred_tr = inner_ridge.predict(X_tr_df)
+            ridge_pred_va = inner_ridge.predict(X_va_df)
+
+            r_tr = y_tr - ridge_pred_tr
+            r_va = y_va - ridge_pred_va
+
+            inner_resid_model, best_n = self._fit_residual_model(
+                X_tr_mat, r_tr, X_va_mat, r_va
+            )
+            resid_pred_va = np.asarray(
+                inner_resid_model.predict(X_va_mat), dtype=float
+            ).reshape(-1)
+
+            best_w = 0.0
+            best_mae = float("inf")
+            for w in self._SHRINKAGE_GRID:
+                cand_pred = np.clip(ridge_pred_va + w * resid_pred_va, 0.0, None)
+                mae = float(np.mean(np.abs(y_va - cand_pred)))
+                if mae < best_mae - 1e-12:
+                    best_mae = mae
+                    best_w = float(w)
+
+            self.shrinkage_weight_ = best_w
+            self.best_iteration_ = best_n
+
+            # Refit Stage 1 Ridge on full fold, and Stage 2 residual model if shrinkage > 0
+            self.ridge_model_ = RidgeBaseline(
+                alpha=self.ridge_alpha, feature_cols=self.feature_cols
+            ).fit(X_valid, y_valid)
+            if self.shrinkage_weight_ > 0.0:
+                r_full = y_valid - self.ridge_model_.predict(X_valid)
+                self.residual_model_, _ = self._fit_residual_model(
+                    X_mat, r_full, fixed_n_trees=best_n
+                )
+            else:
+                self.residual_model_ = None
+        else:
+            # Too few rows for chronological inner tail split: conservative refit
+            self.ridge_model_ = RidgeBaseline(
+                alpha=self.ridge_alpha, feature_cols=self.feature_cols
+            ).fit(X_valid, y_valid)
+            r_full = y_valid - self.ridge_model_.predict(X_valid)
+            fallback_trees = min(50, int(self._default_residual_params().get("n_estimators", 50)))
+            self.residual_model_, self.best_iteration_ = self._fit_residual_model(
+                X_mat, r_full, fixed_n_trees=fallback_trees
+            )
+            self.shrinkage_weight_ = 0.5
+
+        return self
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        if self.ridge_model_ is None or self.feature_cols is None:
+            raise RuntimeError(
+                "RidgeResidualHybridForecaster must be fitted before calling predict()."
+            )
+        base_pred = self.ridge_model_.predict(X)
+        if self.residual_model_ is not None and self.shrinkage_weight_ > 0.0:
+            X_mat = X[self.feature_cols].astype(float)
+            resid_pred = np.asarray(self.residual_model_.predict(X_mat), dtype=float).reshape(-1)
+            pred = base_pred + self.shrinkage_weight_ * resid_pred
+        else:
+            pred = base_pred
+        return np.clip(pred, 0.0, None)
+
+
+def add_causal_regional_features(pooled_df: pd.DataFrame) -> pd.DataFrame:
+    """Attach strictly causal (``<= t``) cross-city regional PM2.5 features.
+
+    Every column at timestamp ``t`` for city ``c`` uses ONLY observations at
+    timestamps ``<= t`` and excludes city ``c`` from leave-one-city-out regional
+    aggregates. Time lags (``t - 6h``) use exact timestamp-indexed lookups and
+    never row-shift across missing hours.
+
+    Columns added:
+      - ``regional_pm25_mean_t``: leave-one-city-out mean ``pm2_5`` across other cities at ``t``.
+      - ``regional_pm25_max_t``: leave-one-city-out max ``pm2_5`` across other cities at ``t``.
+      - ``pm25_diff_vs_regional_t``: ``pm2_5 - regional_pm25_mean_t``.
+      - ``north_basin_pm25_t``: northern Thai basin (``chiang_mai``, ``chiang_rai``, ``nan``)
+        mean ``pm2_5`` at ``t`` (excluding self when other northern basin cities exist).
+      - ``north_basin_pm25_lag6``: ``north_basin_pm25_t`` strictly at ``t - 6h``.
+      - ``regional_pm25_change_6h``: ``regional_pm25_mean_t(t) - regional_pm25_mean_t(t - 6h)``.
+    """
+    out = pooled_df.copy()
+    if out.empty:
+        for col in REGIONAL_FEATURE_COLUMNS:
+            out[col] = pd.Series(dtype="float64")
+        return out
+
+    if "city_id" not in out.columns:
+        raise KeyError("pooled_df must contain a 'city_id' column.")
+    ts_col = "timestamp_utc" if "timestamp_utc" in out.columns else "forecast_issue_time_utc"
+    if ts_col not in out.columns:
+        raise KeyError("pooled_df must contain 'timestamp_utc' or 'forecast_issue_time_utc'.")
+    pm_col = "pm2_5" if "pm2_5" in out.columns else "pm2_5_current"
+    if pm_col not in out.columns:
+        raise KeyError("pooled_df must contain 'pm2_5' or 'pm2_5_current'.")
+
+    ts = pd.to_datetime(out[ts_col], utc=True)
+    cid = out["city_id"].astype(str).str.strip().str.lower()
+    pm25 = pd.to_numeric(out[pm_col], errors="coerce").astype(float)
+
+    tmp = pd.DataFrame({"_ts": ts, "_cid": cid, "_pm25": pm25})
+    pivot = tmp.pivot_table(
+        index="_ts", columns="_cid", values="_pm25", aggfunc="mean", dropna=False
+    )
+    if pivot.empty:
+        for col in REGIONAL_FEATURE_COLUMNS:
+            out[col] = np.nan
+        return out
+
+    all_cities = list(pivot.columns)
+    basin_cities = [c for c in all_cities if c in _NORTH_BASIN_CITIES]
+
+    reg_mean_cols: dict[str, pd.Series] = {}
+    reg_max_cols: dict[str, pd.Series] = {}
+    nb_cols: dict[str, pd.Series] = {}
+
+    for city in all_cities:
+        other_cities = [c for c in all_cities if c != city]
+        if other_cities:
+            other_frame = pivot[other_cities]
+            reg_mean_cols[city] = other_frame.mean(axis=1)
+            reg_max_cols[city] = other_frame.max(axis=1)
+        else:
+            reg_mean_cols[city] = pd.Series(np.nan, index=pivot.index, dtype=float)
+            reg_max_cols[city] = pd.Series(np.nan, index=pivot.index, dtype=float)
+
+        other_basin = [c for c in basin_cities if c != city]
+        nb_source = other_basin if other_basin else basin_cities
+        if nb_source:
+            nb_cols[city] = pivot[nb_source].mean(axis=1)
+        else:
+            nb_cols[city] = pd.Series(np.nan, index=pivot.index, dtype=float)
+
+    reg_mean_wide = pd.DataFrame(reg_mean_cols, index=pivot.index)[all_cities]
+    reg_max_wide = pd.DataFrame(reg_max_cols, index=pivot.index)[all_cities]
+    nb_wide = pd.DataFrame(nb_cols, index=pivot.index)[all_cities]
+
+    mi = pd.MultiIndex.from_product([pivot.index, all_cities])
+    reg_mean_s = pd.Series(reg_mean_wide.to_numpy(dtype=float).ravel(), index=mi)
+    reg_max_s = pd.Series(reg_max_wide.to_numpy(dtype=float).ravel(), index=mi)
+    nb_s = pd.Series(nb_wide.to_numpy(dtype=float).ravel(), index=mi)
+
+    keys_t = pd.MultiIndex.from_arrays([ts, cid])
+    keys_lag6 = pd.MultiIndex.from_arrays([ts - pd.Timedelta(hours=6), cid])
+
+    reg_mean_t = reg_mean_s.reindex(keys_t).to_numpy(dtype=float)
+    reg_max_t = reg_max_s.reindex(keys_t).to_numpy(dtype=float)
+    reg_mean_lag6 = reg_mean_s.reindex(keys_lag6).to_numpy(dtype=float)
+    nb_t = nb_s.reindex(keys_t).to_numpy(dtype=float)
+    nb_lag6 = nb_s.reindex(keys_lag6).to_numpy(dtype=float)
+
+    out["regional_pm25_mean_t"] = reg_mean_t
+    out["regional_pm25_max_t"] = reg_max_t
+    out["pm25_diff_vs_regional_t"] = pm25.to_numpy(dtype=float) - reg_mean_t
+    out["north_basin_pm25_t"] = nb_t
+    out["north_basin_pm25_lag6"] = nb_lag6
+    out["regional_pm25_change_6h"] = reg_mean_t - reg_mean_lag6
+    return out
 
 
 def build_gpu_experimental_specs(
     use_gpu: bool | None = None,
     include_pytorch: bool = True,
+    include_hybrid: bool = True,
+    has_cams: bool = True,
 ) -> list[ExperimentSpec]:
-    """Build ``ExperimentSpec`` candidates for installed GPU/DL backends.
+    """Build Round-2 ``ExperimentSpec`` candidates for hybrid, GPU, and DL backends.
 
-    Checks library availability via ``importlib.util.find_spec`` so local
+    Checks optional library availability via ``importlib.util.find_spec`` so local
     environments without ``xgboost``, ``catboost``, or ``torch`` never crash.
     """
     gpu_enabled = bool(detect_gpu()["has_cuda"]) if use_gpu is None else bool(use_gpu)
     device_tag = "GPU (CUDA)" if gpu_enabled else "CPU"
     specs: list[ExperimentSpec] = []
 
-    if importlib.util.find_spec("xgboost") is not None:
+    if include_hybrid:
         specs.append(
             ExperimentSpec(
-                name="exp_xgb_huber_gpu",
-                model_factory=lambda g=gpu_enabled: XGBoostForecaster(
-                    mode="direct", use_gpu=g
+                name="exp_ridge_lgbm_hybrid",
+                model_factory=lambda: RidgeResidualHybridForecaster(
+                    backend="lightgbm", use_gpu=False
                 ),
                 feature_fn=None,
-                notes=f"XGBoost hist Pseudo-Huber on {device_tag}",
+                notes="Ridge + regularized LightGBM residual hybrid (chronological shrinkage)",
             )
         )
 
-    if importlib.util.find_spec("catboost") is not None:
+    if importlib.util.find_spec("xgboost") is not None:
+        if include_hybrid:
+            specs.append(
+                ExperimentSpec(
+                    name="exp_ridge_xgb_hybrid_gpu",
+                    model_factory=lambda g=gpu_enabled: RidgeResidualHybridForecaster(
+                        backend="xgboost", use_gpu=g
+                    ),
+                    feature_fn=None,
+                    notes=f"Ridge + XGBoost residual hybrid on {device_tag}",
+                )
+            )
         specs.append(
             ExperimentSpec(
-                name="exp_catboost_huber_gpu",
-                model_factory=lambda g=gpu_enabled: CatBoostForecaster(
-                    mode="direct", use_gpu=g
+                name="exp_xgb_delta_gpu",
+                model_factory=lambda g=gpu_enabled: XGBoostForecaster(
+                    mode="persistence_delta", use_gpu=g
                 ),
                 feature_fn=None,
-                notes=f"CatBoost Huber (delta=5.0) on {device_tag}",
+                notes=f"XGBoost persistence-delta (in-fold early stopping) on {device_tag}",
+            )
+        )
+        if has_cams:
+            specs.append(
+                ExperimentSpec(
+                    name="exp_xgb_cams_resid_gpu",
+                    model_factory=lambda g=gpu_enabled: XGBoostForecaster(
+                        mode="cams_residual", use_gpu=g
+                    ),
+                    feature_fn=None,
+                    notes=f"XGBoost CAMS-residual (in-fold early stopping) on {device_tag}",
+                )
+            )
+
+    if importlib.util.find_spec("catboost") is not None:
+        if include_hybrid:
+            specs.append(
+                ExperimentSpec(
+                    name="exp_ridge_catboost_hybrid_gpu",
+                    model_factory=lambda g=gpu_enabled: RidgeResidualHybridForecaster(
+                        backend="catboost", use_gpu=g
+                    ),
+                    feature_fn=None,
+                    notes=f"Ridge + CatBoost residual hybrid on {device_tag}",
+                )
+            )
+        specs.append(
+            ExperimentSpec(
+                name="exp_catboost_delta_gpu",
+                model_factory=lambda g=gpu_enabled: CatBoostForecaster(
+                    mode="persistence_delta", use_gpu=g
+                ),
+                feature_fn=None,
+                notes=f"CatBoost persistence-delta (in-fold early stopping) on {device_tag}",
             )
         )
 
     if include_pytorch and importlib.util.find_spec("torch") is not None:
         specs.append(
             ExperimentSpec(
-                name="exp_pytorch_resmlp_gpu",
+                name="exp_pytorch_delta_gpu",
                 model_factory=lambda g=gpu_enabled: PyTorchTimeSeriesForecaster(
-                    mode="direct", use_gpu=g
+                    mode="persistence_delta", use_gpu=g
                 ),
                 feature_fn=None,
-                notes=f"PyTorch Residual MLP SmoothL1 (beta=5.0) on {device_tag}",
+                notes=f"PyTorch Residual MLP persistence-delta (early stopping) on {device_tag}",
             )
         )
 
@@ -615,6 +1284,7 @@ def build_multicity_pooled_dataset(
     processed_dir: str | Path,
     cities: Sequence[str] | None = None,
     add_city_onehot: bool = True,
+    add_regional_features: bool = True,
 ) -> pd.DataFrame:
     """Load and concatenate hourly city datasets into one chronologically sorted table.
 
@@ -628,6 +1298,9 @@ def build_multicity_pooled_dataset(
         ``processed_dir``.
     add_city_onehot:
         When ``True``, appends numeric ``city_is_<city_id>`` 0/1 indicator columns.
+    add_regional_features:
+        When ``True`` and at least two cities are present, attaches strictly causal
+        cross-city regional PM2.5 features via ``add_causal_regional_features``.
     """
     base = Path(processed_dir)
     if not base.exists():
@@ -668,6 +1341,10 @@ def build_multicity_pooled_dataset(
     sort_cols = [c for c in ("timestamp_utc", "city_id") if c in pooled.columns]
     if sort_cols:
         pooled = pooled.sort_values(sort_cols, kind="mergesort").reset_index(drop=True)
+
+    if add_regional_features and int(pooled["city_id"].nunique()) >= 2:
+        pooled = add_causal_regional_features(pooled)
+
     return pooled
 
 
@@ -775,7 +1452,19 @@ def evaluate_multicity_pooled(
         and c not in prod_feature_cols
         and pd.api.types.is_numeric_dtype(pooled_feat_df[c])
     ]
-    pooled_base_feature_cols = [*prod_feature_cols, *city_indicator_cols]
+    regional_feature_cols = [
+        c
+        for c in REGIONAL_FEATURE_COLUMNS
+        if c in pooled_feat_df.columns
+        and c not in prod_feature_cols
+        and c not in city_indicator_cols
+        and pd.api.types.is_numeric_dtype(pooled_feat_df[c])
+    ]
+    pooled_base_feature_cols = [
+        *prod_feature_cols,
+        *city_indicator_cols,
+        *regional_feature_cols,
+    ]
 
     has_cams = CAMS_COL in target_feat_df.columns and bool(target_feat_df[CAMS_COL].notna().all())
 
@@ -941,9 +1630,12 @@ def evaluate_multicity_pooled(
 
 
 __all__ = [
+    "REGIONAL_FEATURE_COLUMNS",
     "CatBoostForecaster",
     "PyTorchTimeSeriesForecaster",
+    "RidgeResidualHybridForecaster",
     "XGBoostForecaster",
+    "add_causal_regional_features",
     "build_gpu_experimental_specs",
     "build_multicity_pooled_dataset",
     "detect_gpu",
