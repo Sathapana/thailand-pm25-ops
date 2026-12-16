@@ -20,7 +20,7 @@ _HUBER_LGBM_PARAMS: dict[str, Any] = {
     "subsample": 0.8,
     "colsample_bytree": 0.8,
     "random_state": 42,
-    "n_jobs": 2,
+    "n_jobs": -1,
     "verbose": -1,
 }
 

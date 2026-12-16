@@ -12,7 +12,12 @@ A self-contained experimentation sandbox isolated from production (`src/pm25_ops
 1. เปิด Notebook ใน `research_lab/notebooks/`:
    - `00_colab_starter_benchmark.ipynb`: Auto-mount Google Drive, ซิงก์ dataset snapshot แบบ read-only จาก Hugging Face Hub, และรัน benchmark เทียบกับ Production Baselines ทั้งหมด
    - `01_optuna_tuning_resume.ipynb`: รัน Optuna hyperparameter tuning แบบ **disconnect-safe** (เก็บ SQLite study ไว้บน Google Drive กลับมาทำต่อได้ทันทีแม้ Colab ตัดการเชื่อมต่อ)
-2. ตั้งค่า **Colab Secrets** (ไอคอนรูปกุญแจทางซ้ายใน Colab) ก่อนรัน:
+   - `02_gpu_multicity_and_dl.ipynb`: รันโมเดล **GPU-accelerated** (XGBoost CUDA, CatBoost GPU, PyTorch Residual MLP) และ **Multi-City Pooled Training** ข้ามเมืองในไทยแบบ Zero Temporal Leakage
+2. **Colab Pro GPU Runtime (สำหรับ `02_gpu_multicity_and_dl.ipynb`):**
+   - ไปที่ `Runtime → Change runtime type → Hardware accelerator: GPU (T4 / L4 / A100)` ก่อนรัน
+   - **หมายเหตุเรื่อง PyTorch (`torch`):** Google Colab GPU runtime ติดตั้ง `torch` รุ่นที่รองรับ CUDA มาให้ล่วงหน้าแล้ว จึงไม่จำเป็นต้องติดตั้งซ้ำใน `requirements-colab.txt` (ส่วน `xgboost` และ `catboost` จะถูกติดตั้งอัตโนมัติจาก `requirements-colab.txt`)
+   - เมื่อรันเสร็จและซิงก์ผลลง Google Drive แล้ว แนะนำให้ `Runtime → Disconnect and delete runtime` เพื่อประหยัด Colab Pro Compute Units
+3. ตั้งค่า **Colab Secrets** (ไอคอนรูปกุญแจทางซ้ายใน Colab) ก่อนรัน:
 
 | Secret Name | Required? | Description / คำอธิบาย |
 |---|---|---|
@@ -67,6 +72,12 @@ MyDrive/pm25_research/
   - `add_experimental_features(df, horizon_h) -> pd.DataFrame` (strictly causal — zero future leakage)
 - `src_exp.models_exp`:
   - `build_experimental_specs() -> list[ExperimentSpec]`
+- `src_exp.gpu_models`:
+  - `detect_gpu() -> dict` (`has_cuda`, `device_name`, `vram_gb`, `cuda_version`, `cpu_count`)
+  - `XGBoostForecaster`, `CatBoostForecaster`, `PyTorchTimeSeriesForecaster` (GPU/CPU auto-detection, `direct` & `cams_residual` modes)
+  - `build_gpu_experimental_specs(use_gpu=None, include_pytorch=True) -> list[ExperimentSpec]`
+  - `build_multicity_pooled_dataset(processed_dir, cities=None, add_city_onehot=True) -> pd.DataFrame`
+  - `evaluate_multicity_pooled(pooled_df, target_city, horizon_h, experiments, include_conformal=True, paths=None, experiment_group="multicity_pooled_gpu") -> pd.DataFrame`
 
 ---
 

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import subprocess
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
-from research_lab.src_exp import drive_sync
+import research_lab.src_exp as src_exp
+from research_lab.src_exp import drive_sync, gpu_models, models_exp
 from research_lab.src_exp.drive_sync import (
     WorkspacePaths,
     setup_workspace,
@@ -23,6 +28,15 @@ from research_lab.src_exp.eval_harness import (
     run_benchmark,
 )
 from research_lab.src_exp.features_exp import add_experimental_features
+from research_lab.src_exp.gpu_models import (
+    CatBoostForecaster,
+    PyTorchTimeSeriesForecaster,
+    XGBoostForecaster,
+    build_gpu_experimental_specs,
+    build_multicity_pooled_dataset,
+    detect_gpu,
+    evaluate_multicity_pooled,
+)
 from research_lab.src_exp.models_exp import build_experimental_specs
 
 from pm25_ops.modeling.train import generate_synthetic_bangkok_data
@@ -288,3 +302,373 @@ def test_run_benchmark_end_to_end_and_leaderboard_drive_sync(
     saved_second = pd.read_csv(drive_lb)
     assert len(saved_second) == len(res) + len(res2)
     assert set(saved_second["experiment_group"]) == {"smoke_h6", "smoke_h24_exp_only"}
+
+
+def test_models_exp_n_jobs_and_package_exports() -> None:
+    assert models_exp._HUBER_LGBM_PARAMS["n_jobs"] == -1
+    for symbol in (
+        "detect_gpu",
+        "XGBoostForecaster",
+        "CatBoostForecaster",
+        "PyTorchTimeSeriesForecaster",
+        "build_gpu_experimental_specs",
+        "build_multicity_pooled_dataset",
+        "evaluate_multicity_pooled",
+    ):
+        assert hasattr(src_exp, symbol)
+
+
+def test_detect_gpu_cpu_fallback_torch_and_nvidia_smi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. No torch and no nvidia-smi -> clean CPU fallback, never raises
+    monkeypatch.setitem(sys.modules, "torch", None)
+
+    def _raise_missing(*args: Any, **kwargs: Any) -> Any:
+        raise FileNotFoundError("nvidia-smi not found")
+
+    monkeypatch.setattr(subprocess, "run", _raise_missing)
+    cpu_info = detect_gpu()
+    assert cpu_info["has_cuda"] is False
+    assert cpu_info["device_name"] is None
+    assert cpu_info["vram_gb"] is None
+    assert cpu_info["cuda_version"] is None
+    assert isinstance(cpu_info["cpu_count"], int) and cpu_info["cpu_count"] >= 1
+
+    # 2. Fallback to nvidia-smi when torch is unavailable
+    def _fake_nvidia_smi(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--query-gpu=name,memory.total" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="NVIDIA L4, 23034\n", stderr=""
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="| NVIDIA-SMI 535.104  Driver Version: 535.104  CUDA Version: 12.2 |", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_nvidia_smi)
+    smi_info = detect_gpu()
+    assert smi_info["has_cuda"] is True
+    assert smi_info["device_name"] == "NVIDIA L4"
+    assert smi_info["vram_gb"] == round(23034 / 1024.0, 2)
+    assert smi_info["cuda_version"] == "12.2"
+
+    # 3. Preferred torch.cuda path when torch is present
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda idx: "NVIDIA A100-SXM4-40GB",
+            get_device_properties=lambda idx: types.SimpleNamespace(
+                total_memory=int(40.0 * (1024**3))
+            ),
+        ),
+        version=types.SimpleNamespace(cuda="12.1"),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    torch_info = detect_gpu()
+    assert torch_info["has_cuda"] is True
+    assert torch_info["device_name"] == "NVIDIA A100-SXM4-40GB"
+    assert torch_info["vram_gb"] == 40.0
+    assert torch_info["cuda_version"] == "12.1"
+
+
+def test_build_gpu_experimental_specs_optional_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No optional GPU backends installed -> empty list, never crashes
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert build_gpu_experimental_specs(use_gpu=False) == []
+
+    # All three mocked installed -> 3 specs with expected names and GPU/CPU notes
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name in {"xgboost", "catboost", "torch"} else None,
+    )
+    gpu_specs = build_gpu_experimental_specs(use_gpu=True, include_pytorch=True)
+    assert [s.name for s in gpu_specs] == [
+        "exp_xgb_huber_gpu",
+        "exp_catboost_huber_gpu",
+        "exp_pytorch_resmlp_gpu",
+    ]
+    assert all("GPU" in s.notes for s in gpu_specs)
+
+    cpu_specs_no_torch = build_gpu_experimental_specs(use_gpu=False, include_pytorch=False)
+    assert [s.name for s in cpu_specs_no_torch] == [
+        "exp_xgb_huber_gpu",
+        "exp_catboost_huber_gpu",
+    ]
+    assert all("CPU" in s.notes for s in cpu_specs_no_torch)
+
+
+def test_gpu_forecasters_fallback_and_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        gpu_models,
+        "detect_gpu",
+        lambda: {
+            "has_cuda": False,
+            "device_name": None,
+            "vram_gb": None,
+            "cuda_version": None,
+            "cpu_count": 4,
+        },
+    )
+
+    # Auto-detect CPU defaults
+    xgb_cpu = XGBoostForecaster()
+    assert xgb_cpu.use_gpu is False
+    assert xgb_cpu.params["tree_method"] == "hist"
+    assert xgb_cpu.params["device"] == "cpu"
+    assert xgb_cpu.params["n_jobs"] == -1
+    assert xgb_cpu.params["objective"] == "reg:pseudohubererror"
+
+    cb_cpu = CatBoostForecaster()
+    assert cb_cpu.use_gpu is False
+    assert cb_cpu.params["task_type"] == "CPU"
+    assert cb_cpu.params["loss_function"] == "Huber:delta=5.0"
+    assert cb_cpu.params["verbose"] == 0
+
+    pt_cpu = PyTorchTimeSeriesForecaster()
+    assert pt_cpu.use_gpu is False
+    assert pt_cpu.device_str == "cpu"
+
+    # Explicit GPU request sets GPU params
+    assert XGBoostForecaster(use_gpu=True).params["device"] == "cuda"
+    assert CatBoostForecaster(use_gpu=True).params["task_type"] == "GPU"
+    assert PyTorchTimeSeriesForecaster(use_gpu=True).device_str == "cuda"
+
+    # Validation errors
+    with pytest.raises(ValueError, match="mode"):
+        XGBoostForecaster(mode="invalid")
+    with pytest.raises(ValueError, match="mode"):
+        CatBoostForecaster(mode="invalid")
+    with pytest.raises(ValueError, match="mode"):
+        PyTorchTimeSeriesForecaster(mode="invalid")
+
+    X_small = pd.DataFrame(
+        {
+            "pm2_5_current": [20.0, 30.0, 40.0, 50.0],
+            "cams_pm2_5_forecast": [18.0, 28.0, 45.0, 48.0],
+        }
+    )
+    y_small = np.array([22.0, 31.0, 39.0, 52.0])
+
+    with pytest.raises(RuntimeError, match="fitted"):
+        xgb_cpu.predict(X_small)
+    with pytest.raises(RuntimeError, match="fitted"):
+        cb_cpu.predict(X_small)
+    with pytest.raises(RuntimeError, match="fitted"):
+        pt_cpu.predict(X_small)
+
+    # Missing libraries raise informative ImportError on fit()
+    monkeypatch.setitem(sys.modules, "xgboost", None)
+    monkeypatch.setitem(sys.modules, "catboost", None)
+    monkeypatch.setitem(sys.modules, "torch", None)
+    with pytest.raises(ImportError, match="xgboost"):
+        xgb_cpu.fit(X_small, y_small)
+    with pytest.raises(ImportError, match="catboost"):
+        cb_cpu.fit(X_small, y_small)
+    with pytest.raises(ImportError, match="PyTorch"):
+        pt_cpu.fit(X_small, y_small)
+
+    # Mock xgboost & catboost to verify direct, cams_residual, and CUDA->CPU runtime fallback
+    class _FakeRegressor:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.mean_ = 0.0
+
+        def fit(self, X: pd.DataFrame, y: np.ndarray) -> _FakeRegressor:
+            if self.kwargs.get("device") == "cuda" or self.kwargs.get("task_type") == "GPU":
+                raise RuntimeError("CUDA driver version is insufficient for GPU device")
+            self.mean_ = float(np.mean(y))
+            return self
+
+        def predict(self, X: pd.DataFrame) -> np.ndarray:
+            return np.full(len(X), self.mean_, dtype=float)
+
+    monkeypatch.setitem(
+        sys.modules, "xgboost", types.SimpleNamespace(XGBRegressor=_FakeRegressor)
+    )
+    monkeypatch.setitem(
+        sys.modules, "catboost", types.SimpleNamespace(CatBoostRegressor=_FakeRegressor)
+    )
+
+    xgb_res = XGBoostForecaster(mode="cams_residual", use_gpu=True)
+    xgb_res.fit(X_small, y_small)
+    assert xgb_res.use_gpu is False  # fell back cleanly to CPU
+    assert xgb_res.device == "cpu"
+    xgb_preds = xgb_res.predict(X_small)
+    expected_resid = float(np.mean(y_small - X_small["cams_pm2_5_forecast"].to_numpy()))
+    np.testing.assert_allclose(
+        xgb_preds, np.clip(X_small["cams_pm2_5_forecast"].to_numpy() + expected_resid, 0.0, None)
+    )
+
+    cb_dir = CatBoostForecaster(mode="direct", use_gpu=True)
+    cb_dir.fit(X_small, y_small)
+    assert cb_dir.use_gpu is False
+    assert cb_dir.task_type == "CPU"
+    np.testing.assert_allclose(cb_dir.predict(X_small), np.full(len(X_small), np.mean(y_small)))
+
+
+def test_build_multicity_pooled_dataset(tmp_path: Path) -> None:
+    bkk = generate_synthetic_bangkok_data(n_hours=48, seed=1, city_id="bangkok")
+    cnx = generate_synthetic_bangkok_data(n_hours=48, seed=2, city_id="chiang_mai")
+    hkt = generate_synthetic_bangkok_data(n_hours=48, seed=3, city_id="phuket")
+    bkk.to_parquet(tmp_path / "bangkok.parquet", index=False)
+    cnx.to_parquet(tmp_path / "chiang_mai.parquet", index=False)
+    hkt.to_parquet(tmp_path / "phuket.parquet", index=False)
+
+    # Load all cities with one-hot indicators
+    pooled_all = build_multicity_pooled_dataset(tmp_path)
+    assert len(pooled_all) == 48 * 3
+    assert set(pooled_all["city_id"]) == {"bangkok", "chiang_mai", "phuket"}
+    assert pooled_all["timestamp_utc"].is_monotonic_increasing
+    for cid in ("bangkok", "chiang_mai", "phuket"):
+        col = f"city_is_{cid}"
+        assert col in pooled_all.columns
+        assert pd.api.types.is_numeric_dtype(pooled_all[col])
+        assert set(pooled_all[col].unique()) == {0, 1}
+        assert int(pooled_all[col].sum()) == 48
+
+    # Filter subset of cities without one-hot columns
+    pooled_sub = build_multicity_pooled_dataset(
+        tmp_path, cities=["bangkok", "chiang_mai"], add_city_onehot=False
+    )
+    assert len(pooled_sub) == 48 * 2
+    assert set(pooled_sub["city_id"]) == {"bangkok", "chiang_mai"}
+    assert not any(c.startswith("city_is_") for c in pooled_sub.columns)
+
+    with pytest.raises(FileNotFoundError):
+        build_multicity_pooled_dataset(tmp_path, cities=["unknown_city"])
+
+
+def test_evaluate_multicity_pooled_zero_leakage_and_drive_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PM25_DRIVE_ROOT", raising=False)
+    monkeypatch.setattr(drive_sync, "is_colab", lambda: False)
+
+    paths = setup_workspace(drive_subdir="pm25_pooled", local_root=tmp_path)
+    bkk = generate_synthetic_bangkok_data(n_hours=24 * 25, seed=10, city_id="bangkok")
+    cnx = generate_synthetic_bangkok_data(n_hours=24 * 25, seed=20, city_id="chiang_mai")
+    bkk.to_parquet(paths.processed_dir / "bangkok.parquet", index=False)
+    cnx.to_parquet(paths.processed_dir / "chiang_mai.parquet", index=False)
+
+    pooled_df = build_multicity_pooled_dataset(paths.processed_dir, add_city_onehot=True)
+
+    # Spy model that records exact train/val timestamps & cities on every CV fold
+    fold_records: list[dict[str, Any]] = []
+
+    class _LeakageSpyEstimator:
+        accepts_dataframe = True
+
+        def __init__(self) -> None:
+            self.train_mean = 0.0
+            self.fold_info: dict[str, Any] = {}
+
+        def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray) -> _LeakageSpyEstimator:
+            self.train_mean = float(np.mean(y))
+            self.fold_info = {
+                "train_cities": set(X["city_id"].unique()),
+                "train_n_rows": len(X),
+                "train_max_issue_ts": pd.to_datetime(X["timestamp_utc"], utc=True).max(),
+                "train_max_target_ts": pd.to_datetime(X["target_time_utc"], utc=True).max(),
+                "train_mean": self.train_mean,
+            }
+            return self
+
+        def predict(self, X: pd.DataFrame) -> np.ndarray:
+            self.fold_info["val_cities"] = set(X["city_id"].unique())
+            self.fold_info["val_min_issue_ts"] = pd.to_datetime(X["timestamp_utc"], utc=True).min()
+            fold_records.append(self.fold_info)
+            return np.full(len(X), self.train_mean, dtype=float)
+
+    exp_specs = [
+        ExperimentSpec(
+            name="exp_pooled_spy",
+            model_factory=_LeakageSpyEstimator,
+            feature_fn=None,
+            notes="Leakage audit spy estimator",
+        ),
+        ExperimentSpec(
+            name="exp_pooled_lgbm_plus_feat",
+            model_factory=None,
+            feature_fn=add_experimental_features,
+            notes="Pooled LightGBM + causal features",
+        ),
+    ]
+
+    res = evaluate_multicity_pooled(
+        pooled_df,
+        target_city="bangkok",
+        horizon_h=6,
+        experiments=exp_specs,
+        include_conformal=True,
+        paths=paths,
+        experiment_group="multicity_pooled_test",
+    )
+
+    # 1. Exact leaderboard schema & finite metrics
+    assert list(res.columns) == list(LEADERBOARD_COLUMNS)
+    assert len(res) == 2
+    assert res["is_experimental"].all()
+    assert set(res["city_id"]) == {"bangkok"}
+    assert set(res["horizon_h"]) == {6}
+    assert set(res["experiment_group"]) == {"multicity_pooled_test"}
+    assert np.all(np.isfinite(res["cv_mae"]))
+    assert np.all(np.isfinite(res["cv_rmse"]))
+    assert np.all(np.isfinite(res["delta_vs_prod_champion_mae"]))
+    assert np.all((res["conformal_coverage_90"] >= 0.0) & (res["conformal_coverage_90"] <= 1.0))
+
+    # 2. Cross-check delta_vs_prod_champion_mae matches single-city run_benchmark production champion
+    single_city_bench = run_benchmark(
+        bkk,
+        city_id="bangkok",
+        horizon_h=6,
+        experiments=[],
+        include_production_baselines=True,
+        include_conformal=False,
+        paths=None,
+    )
+    expected_prod_champion_mae = float(single_city_bench["cv_mae"].min())
+    np.testing.assert_allclose(
+        res["delta_vs_prod_champion_mae"].to_numpy(dtype=float),
+        res["cv_mae"].to_numpy(dtype=float) - expected_prod_champion_mae,
+        atol=1e-12,
+    )
+
+    # 3. Strict zero temporal leakage proof across ALL cities on EVERY fold
+    assert len(fold_records) == 3
+    for rec in fold_records:
+        assert rec["train_cities"] == {"bangkok", "chiang_mai"}
+        assert rec["val_cities"] == {"bangkok"}
+        assert rec["train_max_issue_ts"] < rec["val_min_issue_ts"]
+        assert rec["train_max_target_ts"] < rec["val_min_issue_ts"]
+
+    # 4. Future-mutation invariance on fold 0 across BOTH cities
+    fold0_cutoff = fold_records[0]["train_max_target_ts"]
+    fold0_mean_before = fold_records[0]["train_mean"]
+    mutated_pooled = pooled_df.copy()
+    mutated_pooled.loc[
+        pd.to_datetime(mutated_pooled["timestamp_utc"], utc=True) > fold0_cutoff, "pm2_5"
+    ] = 999.0
+    fold_records.clear()
+    evaluate_multicity_pooled(
+        mutated_pooled,
+        target_city="bangkok",
+        horizon_h=6,
+        experiments=[exp_specs[0]],
+        include_conformal=False,
+        paths=None,
+    )
+    assert fold_records[0]["train_mean"] == pytest.approx(fold0_mean_before, abs=1e-12)
+
+    # 5. Leaderboard persisted locally and synced to Drive
+    local_lb = paths.results_dir / "leaderboard.csv"
+    drive_lb = paths.drive_root / "results" / "leaderboard.csv"
+    assert local_lb.exists()
+    assert drive_lb.exists()
+    saved_df = pd.read_csv(drive_lb)
+    assert len(saved_df) == 2
+    assert set(saved_df["experiment_group"]) == {"multicity_pooled_test"}

@@ -9,13 +9,29 @@ from .drive_sync import (
 )
 from .eval_harness import ExperimentSpec, load_city_dataset, run_benchmark
 from .features_exp import add_experimental_features
+from .gpu_models import (
+    CatBoostForecaster,
+    PyTorchTimeSeriesForecaster,
+    XGBoostForecaster,
+    build_gpu_experimental_specs,
+    build_multicity_pooled_dataset,
+    detect_gpu,
+    evaluate_multicity_pooled,
+)
 from .models_exp import build_experimental_specs
 
 __all__ = [
+    "CatBoostForecaster",
     "ExperimentSpec",
+    "PyTorchTimeSeriesForecaster",
     "WorkspacePaths",
+    "XGBoostForecaster",
     "add_experimental_features",
     "build_experimental_specs",
+    "build_gpu_experimental_specs",
+    "build_multicity_pooled_dataset",
+    "detect_gpu",
+    "evaluate_multicity_pooled",
     "is_colab",
     "load_city_dataset",
     "run_benchmark",
