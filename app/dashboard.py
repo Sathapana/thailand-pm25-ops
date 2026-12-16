@@ -803,6 +803,14 @@ MODEL_LABELS: dict[str, dict[str, str]] = {
     "persistence": {"th": "ค่าล่าสุด (persistence)", "en": "Latest value (persistence)"},
     "seasonal_naive_24h": {"th": "ค่าเวลาเดียวกันเมื่อวาน", "en": "Same hour yesterday"},
     "raw_cams": {"th": "CAMS ไม่ปรับแก้", "en": "Raw CAMS"},
+    "pooled_ridge_plus_regional": {
+        "th": "สมการถดถอย ridge รวมหลายเมือง (+ภูมิภาค)",
+        "en": "Multi-city Ridge (+regional)",
+    },
+    "pooled_ridge_lgbm_hybrid": {
+        "th": "โมเดลผสม Ridge + LightGBM รวมหลายเมือง",
+        "en": "Multi-city Ridge + LightGBM hybrid",
+    },
 }
 
 
@@ -1117,7 +1125,7 @@ def format_feature_value(name: str, value: Any, lang: str = "th") -> str:
         days = ("จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์") if lang == "th" else (
             "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
         return days[day]
-    if name.startswith(("is_",)):
+    if name.startswith(("is_", "city_is_")):
         return ("ใช่" if v >= 0.5 else "ไม่ใช่") if lang == "th" else ("yes" if v >= 0.5 else "no")
     if name.endswith(("_sin", "_cos")):
         return f"{v:+.2f}"
@@ -1280,7 +1288,9 @@ def _model_kind_note(model_name: str) -> str:
     name = (model_name or "").split("@")[0]
     if "fallback" in name:
         return "why_model_fallback"
-    if name.startswith("lgbm"):
+    if "hybrid" in name:
+        return "why_model_hybrid"
+    if name.startswith("lgbm") or "_lgbm" in name:
         return "why_model_lightgbm"
     if name in {"persistence", "seasonal_naive_24h", "raw_cams"}:
         return "why_model_column"

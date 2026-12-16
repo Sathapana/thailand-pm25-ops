@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import pytest
-from app.content import CITY_NAMES, GROUP_LABELS, PM25_LEVELS, classify_pm25
-from app.dashboard import MODEL_LABELS, THAI_PCD_ORANGE, THAI_PCD_RED, US_EPA_UNHEALTHY
+from app.content import CITY_NAMES, GROUP_LABELS, PM25_LEVELS, classify_pm25, feature_label
+from app.dashboard import (
+    MODEL_LABELS,
+    THAI_PCD_ORANGE,
+    THAI_PCD_RED,
+    US_EPA_UNHEALTHY,
+    _model_kind_note,
+)
 
 from pm25_ops.config import active_city_ids, load_thresholds
-from pm25_ops.modeling.explain import GROUP_KEYS
+from pm25_ops.features.regional import REGIONAL_FEATURE_COLUMNS
+from pm25_ops.modeling.explain import GROUP_KEYS, feature_group
 from pm25_ops.modeling.train import build_model_factories
 from pm25_ops.monitoring.alerts import classify_severity
 from pm25_ops.serving.api import classify_thai_pcd_aqi
+
+POOLED_MODEL_KEYS: frozenset[str] = frozenset(
+    {"pooled_ridge_plus_regional", "pooled_ridge_lgbm_hybrid"}
+)
 
 
 def test_group_labels_match_explain_group_keys() -> None:
@@ -74,10 +85,30 @@ def test_city_names_match_active_cities_config() -> None:
 
 
 def test_model_labels_match_training_candidates() -> None:
-    """``app.dashboard.MODEL_LABELS`` covers every candidate model built in ``modeling.train``."""
+    """``app.dashboard.MODEL_LABELS`` covers single-city and pooled training candidates."""
     factories = build_model_factories(["pm2_5_current"], has_cams=True)
-    assert set(MODEL_LABELS.keys()) == set(factories.keys())
-    for model_key in factories:
+    expected_keys = set(factories.keys()) | POOLED_MODEL_KEYS
+    assert set(MODEL_LABELS.keys()) == expected_keys
+    for model_key in expected_keys:
         labels = MODEL_LABELS[model_key]
         assert labels.get("th"), f"Missing Thai label for model {model_key!r}"
         assert labels.get("en"), f"Missing English label for model {model_key!r}"
+
+    assert _model_kind_note("pooled_ridge_plus_regional@2026-12-15") == "why_model_ridge"
+    assert _model_kind_note("pooled_ridge_lgbm_hybrid@2026-12-15") == "why_model_hybrid"
+
+
+def test_regional_features_have_bilingual_labels_and_groups() -> None:
+    """Every regional feature and city indicator has TH/EN copy and maps to a valid group."""
+    for col in REGIONAL_FEATURE_COLUMNS:
+        assert feature_group(col) == "recent_pm"
+        for lang in ("th", "en"):
+            label, unit = feature_label(col, lang)
+            assert label != col, (col, lang)
+            assert unit == "µg/m³"
+
+    for cid in active_city_ids():
+        col = f"city_is_{cid}"
+        for lang in ("th", "en"):
+            label, _ = feature_label(col, lang)
+            assert label != col, (col, lang)

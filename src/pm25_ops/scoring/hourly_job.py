@@ -30,6 +30,10 @@ from pm25_ops.features.pipeline import (
     get_feature_columns,
     interpolate_short_gaps,
 )
+from pm25_ops.features.regional import (
+    REGIONAL_FEATURE_COLUMNS,
+    add_causal_regional_features,
+)
 from pm25_ops.ingestion.firms import FirmsClient
 from pm25_ops.ingestion.open_meteo import (
     AEROSOL_VARIABLES,
@@ -337,6 +341,213 @@ EXPLANATION_LEDGER_COLUMNS: tuple[str, ...] = (
 )
 
 
+def _inject_city_indicator_columns(
+    df: pd.DataFrame,
+    *,
+    city_id: str,
+    model: Any,
+) -> pd.DataFrame:
+    """Auto-fill ``city_is_<cid>`` one-hot columns required by pooled registry models."""
+    meta = getattr(model, "metadata", None)
+    if not isinstance(meta, dict):
+        return df
+    feature_cols = meta.get("feature_columns") or ()
+    indicator_cols = [
+        str(col)
+        for col in feature_cols
+        if isinstance(col, str) and col.startswith("city_is_") and col not in df.columns
+    ]
+    if not indicator_cols:
+        return df
+    out = df.copy()
+    normalized_city = str(city_id).strip().lower()
+    for col in indicator_cols:
+        target_cid = col[len("city_is_") :].strip().lower()
+        out[col] = 1.0 if target_cid == normalized_city else 0.0
+    return out
+
+
+def _attach_regional_features(
+    feats: pd.DataFrame,
+    regional_df: pd.DataFrame | None,
+    *,
+    city_id: str,
+    as_of_utc: pd.Timestamp,
+) -> pd.DataFrame:
+    """Merge strictly causal (``<= as_of_utc``) regional PM2.5 features onto ``feats``."""
+    if regional_df is None or regional_df.empty or feats.empty:
+        return feats
+    reg = regional_df.copy()
+    if "city_id" in reg.columns:
+        target_cid = str(city_id).strip().lower()
+        reg = reg[reg["city_id"].astype(str).str.strip().str.lower() == target_cid]
+    if reg.empty:
+        return feats
+    ts_col = "timestamp_utc" if "timestamp_utc" in reg.columns else "forecast_issue_time_utc"
+    if ts_col not in reg.columns:
+        return feats
+    reg_cols = [c for c in REGIONAL_FEATURE_COLUMNS if c in reg.columns]
+    if not reg_cols:
+        return feats
+
+    reg[ts_col] = pd.to_datetime(reg[ts_col], utc=True)
+    reg = reg[reg[ts_col] <= as_of_utc].drop_duplicates(subset=[ts_col], keep="last")
+    if reg.empty:
+        return feats
+
+    reg_indexed = reg.set_index(ts_col)
+    issue_ts = pd.to_datetime(feats["forecast_issue_time_utc"], utc=True)
+    out = feats.copy()
+    for col in reg_cols:
+        out[col] = issue_ts.map(reg_indexed[col]).astype(float)
+    return out
+
+
+def _extract_reconciled_pairs(
+    recent_reconciled: pd.DataFrame | None,
+    *,
+    city_id: str,
+    horizon_h: int,
+    as_of_utc: pd.Timestamp,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract chronologically ordered finite ``(y_true, y_pred)`` pairs for ``(city_id, horizon_h)``."""
+    empty = np.array([], dtype=float)
+    if recent_reconciled is None or recent_reconciled.empty:
+        return empty, empty
+
+    df = recent_reconciled.copy()
+    if "city_id" in df.columns:
+        target_cid = str(city_id).strip().lower()
+        df = df[df["city_id"].astype(str).str.strip().str.lower() == target_cid]
+    if "horizon_h" in df.columns:
+        df = df[pd.to_numeric(df["horizon_h"], errors="coerce") == int(horizon_h)]
+    if df.empty:
+        return empty, empty
+
+    if "target_time_utc" in df.columns:
+        df["target_time_utc"] = pd.to_datetime(df["target_time_utc"], utc=True)
+        df = df[df["target_time_utc"] <= as_of_utc]
+        sort_cols = ["target_time_utc"]
+        if "forecast_issue_time_utc" in df.columns:
+            df["forecast_issue_time_utc"] = pd.to_datetime(df["forecast_issue_time_utc"], utc=True)
+            sort_cols.append("forecast_issue_time_utc")
+        df = df.sort_values(sort_cols, kind="stable")
+    elif "forecast_issue_time_utc" in df.columns:
+        df["forecast_issue_time_utc"] = pd.to_datetime(df["forecast_issue_time_utc"], utc=True)
+        df = df.sort_values("forecast_issue_time_utc", kind="stable")
+
+    if df.empty:
+        return empty, empty
+
+    true_col = "y_actual" if "y_actual" in df.columns else ("y_true" if "y_true" in df.columns else None)
+    if true_col is None or "y_pred" not in df.columns:
+        return empty, empty
+
+    y_true = pd.to_numeric(df[true_col], errors="coerce").to_numpy(dtype=float)
+    y_pred = pd.to_numeric(df["y_pred"], errors="coerce").to_numpy(dtype=float)
+    mask = np.isfinite(y_true) & np.isfinite(y_pred)
+    return y_true[mask], y_pred[mask]
+
+
+def _resolve_interval_halfwidths(
+    model: Any,
+    *,
+    recent_true: np.ndarray | None = None,
+    recent_pred: np.ndarray | None = None,
+) -> tuple[float, float]:
+    """Return effective ``(q80, q90)`` interval halfwidths via online ACI with static fallback."""
+    if hasattr(model, "effective_interval_halfwidths"):
+        has_recent = (
+            recent_true is not None
+            and recent_pred is not None
+            and len(recent_true) > 0
+            and len(recent_true) == len(recent_pred)
+        )
+        q80, q90 = model.effective_interval_halfwidths(
+            recent_true=recent_true if has_recent else None,
+            recent_pred=recent_pred if has_recent else None,
+        )
+        q80_f, q90_f = float(q80), float(q90)
+        if np.isfinite(q80_f) and np.isfinite(q90_f):
+            return max(0.0, q80_f), max(0.0, q90_f)
+    if hasattr(model, "conformal_halfwidths"):
+        q80, q90 = model.conformal_halfwidths()
+        return max(0.0, float(q80)), max(0.0, float(q90))
+    conf = model.metadata["conformal"]
+    return max(0.0, float(conf["q80"])), max(0.0, float(conf["q90"]))
+
+
+def _assemble_regional_features(
+    *,
+    city_obs_frames: dict[str, pd.DataFrame],
+    store: DuckDBStore,
+    as_of_utc: pd.Timestamp,
+    target_source: str,
+    station_cfg: StationTargetConfig | None,
+) -> dict[str, pd.DataFrame]:
+    """Assemble strictly causal (``<= as_of_utc``) cross-city regional PM2.5 features."""
+    frames: list[pd.DataFrame] = []
+
+    if target_source == "station" and station_cfg is not None:
+        db_hist = store.query_city_station_target(
+            min_stations=station_cfg.min_stations,
+            aggregation=station_cfg.aggregation,
+        )
+        if not db_hist.empty:
+            frames.append(db_hist[["city_id", "timestamp_utc", "pm2_5"]].copy())
+    else:
+        db_aq = store.query_air_quality(source="open_meteo_aq")
+        if not db_aq.empty:
+            frames.append(db_aq[["city_id", "timestamp_utc", "pm2_5"]].copy())
+
+    obs_min_times: list[pd.Timestamp] = []
+    for obs_frame in city_obs_frames.values():
+        if obs_frame.empty:
+            continue
+        if {"city_id", "timestamp_utc", "pm2_5"}.issubset(obs_frame.columns):
+            sub = obs_frame[["city_id", "timestamp_utc", "pm2_5"]].copy()
+            ts = pd.to_datetime(sub["timestamp_utc"], utc=True)
+            if not ts.empty:
+                obs_min_times.append(ts.min())
+            frames.append(sub)
+
+    if not frames:
+        return {}
+
+    pooled = pd.concat(frames, ignore_index=True)
+    pooled["city_id"] = pooled["city_id"].astype(str).str.strip().str.lower()
+    pooled["timestamp_utc"] = pd.to_datetime(pooled["timestamp_utc"], utc=True)
+    pooled["pm2_5"] = pd.to_numeric(pooled["pm2_5"], errors="coerce").astype(float)
+
+    min_needed_utc = (
+        min(obs_min_times) - pd.Timedelta(hours=6)
+        if obs_min_times
+        else as_of_utc - pd.Timedelta(days=DEFAULT_STATION_HISTORY_DAYS)
+    )
+    pooled = pooled[
+        (pooled["timestamp_utc"] >= min_needed_utc)
+        & (pooled["timestamp_utc"] <= as_of_utc)
+    ]
+    pooled = pooled.drop_duplicates(subset=["city_id", "timestamp_utc"], keep="last")
+    if pooled.empty or int(pooled["city_id"].nunique()) < 2:
+        return {}
+
+    reg_all = add_causal_regional_features(pooled)
+    keep_cols = ["timestamp_utc", *REGIONAL_FEATURE_COLUMNS]
+    out: dict[str, pd.DataFrame] = {}
+    for cid in city_obs_frames:
+        norm_cid = str(cid).strip().lower()
+        sub = reg_all[reg_all["city_id"] == norm_cid]
+        if not sub.empty:
+            out[cid] = (
+                sub[keep_cols]
+                .sort_values("timestamp_utc")
+                .drop_duplicates(subset=["timestamp_utc"], keep="last")
+                .reset_index(drop=True)
+            )
+    return out
+
+
 def explain_latest_issue(
     feats: pd.DataFrame,
     *,
@@ -366,8 +577,11 @@ def explain_latest_issue(
             registry_model = load_registry_model(model_dir, city_id, horizon_h)
             if registry_model is None or registry_model.name != model_name:
                 return empty  # legacy pickled artifact: not explained
-            if np.isfinite(registry_model.predict(latest)).all():
-                expl, name = explain_registry_model(registry_model, latest), model_name
+            latest_for_model = _inject_city_indicator_columns(
+                latest, city_id=city_id, model=registry_model
+            )
+            if np.isfinite(registry_model.predict(latest_for_model)).all():
+                expl, name = explain_registry_model(registry_model, latest_for_model), model_name
             # else: the champion could not score this row, so the fallback produced it
         if expl is None:
             expl = explain_fallback(latest, horizon_h)
@@ -376,7 +590,11 @@ def explain_latest_issue(
         return empty
     expl = expl.drop(columns=["row"])
     expl["in_model"] = True
-    unused = [c for c in get_feature_columns(latest, include_cams=True) if c not in set(expl["feature"])]
+    candidate_cols = [
+        *get_feature_columns(latest, include_cams=True),
+        *(c for c in REGIONAL_FEATURE_COLUMNS if c in latest.columns),
+    ]
+    unused = [c for c in candidate_cols if c not in set(expl["feature"])]
     if unused:
         context = pd.DataFrame(
             {
@@ -442,13 +660,15 @@ def _predict_with_artifact_or_fallback(
     city_id: str,
     horizon_h: int,
     model_dir: Path | None = None,
+    recent_true: np.ndarray | None = None,
+    recent_pred: np.ndarray | None = None,
 ) -> tuple[pd.Series, str, pd.DataFrame | None]:
     """Predict PM2.5 with the registry champion, a legacy artifact, or the CAMS/persistence blend.
 
-    Returns ``(y_pred, model_name, intervals)``; ``intervals`` holds calibrated
-    ``pred_lower_80 / pred_upper_80 / pred_lower_90 / pred_upper_90`` for registry models and
-    is ``None`` otherwise. Rows a model cannot score (e.g. CAMS missing for a CAMS-residual
-    model) get the fallback value, so no prediction is ever NaN.
+    Returns ``(y_pred, model_name, intervals)``; ``intervals`` holds calibrated (or online ACI
+    adapted) ``pred_lower_80 / pred_upper_80 / pred_lower_90 / pred_upper_90`` for registry
+    models and is ``None`` otherwise. Rows a model cannot score (e.g. CAMS missing for a
+    CAMS-residual model) get the fallback value, so no prediction is ever NaN.
     """
     fallback = _fallback_blend(feat_df, horizon_h)
 
@@ -458,7 +678,10 @@ def _predict_with_artifact_or_fallback(
         logger.warning("Registry model for %s +%dh could not be loaded (%s).", city_id, horizon_h, exc)
         registry_model = None
     if registry_model is not None:
-        missing = registry_model.missing_required(feat_df)
+        scoring_df = _inject_city_indicator_columns(
+            feat_df, city_id=city_id, model=registry_model
+        )
+        missing = registry_model.missing_required(scoring_df)
         if missing:
             logger.warning(
                 "Registry model %s for %s +%dh needs missing columns %s; using fallback.",
@@ -466,13 +689,26 @@ def _predict_with_artifact_or_fallback(
             )
         else:
             try:
-                raw = pd.Series(registry_model.predict(feat_df), index=feat_df.index, dtype=float)
+                raw = pd.Series(registry_model.predict(scoring_df), index=feat_df.index, dtype=float)
                 n_bad = int(raw.isna().sum())
                 if n_bad:
                     logger.warning("%d rows not scorable by %s; using fallback for them.", n_bad, registry_model.name)
                 preds = raw.fillna(fallback)
-                intervals = registry_model.intervals(preds.to_numpy(dtype=float))
-                intervals.index = feat_df.index
+                q80, q90 = _resolve_interval_halfwidths(
+                    registry_model,
+                    recent_true=recent_true,
+                    recent_pred=recent_pred,
+                )
+                y_clipped = np.clip(preds.to_numpy(dtype=float), 0.0, None)
+                intervals = pd.DataFrame(
+                    {
+                        "pred_lower_80": np.clip(y_clipped - q80, 0.0, None),
+                        "pred_upper_80": y_clipped + q80,
+                        "pred_lower_90": np.clip(y_clipped - q90, 0.0, None),
+                        "pred_upper_90": y_clipped + q90,
+                    },
+                    index=feat_df.index,
+                )
                 return preds, registry_model.name, intervals
             except Exception as exc:
                 logger.warning(
@@ -523,11 +759,14 @@ def _build_city_predictions(
     fire_coverage_start_utc: pd.Timestamp | None = None,
     city_latlon: tuple[float, float] | None = None,
     explanations_out: list[pd.DataFrame] | None = None,
+    regional_df: pd.DataFrame | None = None,
+    recent_reconciled: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Generate validated +6h / +24h predictions for recent issue times up to ``as_of_utc``.
 
     With ``explanations_out``, the per-feature explanation of each horizon's newest forecast
-    is appended to it.
+    is appended to it. Optional ``regional_df`` attaches strictly causal cross-city regional
+    PM2.5 features, and optional ``recent_reconciled`` feeds online ACI interval adaptation.
     """
     joined = (
         aq_actuals.merge(
@@ -568,11 +807,25 @@ def _build_city_predictions(
             continue
 
         feats["cams_pm2_5_forecast"] = feats["target_time_utc"].map(cams_lookup).astype(float)
+        feats = _attach_regional_features(
+            feats,
+            regional_df,
+            city_id=city_id,
+            as_of_utc=as_of_utc,
+        )
+        recent_true, recent_pred = _extract_reconciled_pairs(
+            recent_reconciled,
+            city_id=city_id,
+            horizon_h=int(horizon_h),
+            as_of_utc=as_of_utc,
+        )
         y_pred, model_name, intervals = _predict_with_artifact_or_fallback(
             feats,
             city_id=city_id,
             horizon_h=int(horizon_h),
             model_dir=model_dir,
+            recent_true=recent_true if recent_true.size > 0 else None,
+            recent_pred=recent_pred if recent_pred.size > 0 else None,
         )
         if explanations_out is not None:
             explanations_out.append(
@@ -748,6 +1001,8 @@ def run_hourly_job(
                 hotspots = None
                 fire_coverage_start_utc = None
         client_cm = None if synthetic_smoke else OpenMeteoClient(pace_sec=pace_sec)
+        city_scoring_inputs: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series]] = {}
+        city_obs_frames: dict[str, pd.DataFrame] = {}
         try:
             for city_id in city_list:
                 if synthetic_smoke:
@@ -828,28 +1083,58 @@ def run_hourly_job(
                         wx_df, default_source="open_meteo_forecast", validate=True
                     )
 
-                preds_df = _build_city_predictions(
-                    hotspots=hotspots,
-                    fire_coverage_start_utc=fire_coverage_start_utc,
-                    city_latlon=city_coords.get(city_id),
-                    city_id=city_id,
-                    aq_actuals=obs_frame,
-                    wx_df=wx_df,
-                    cams_lookup=cams_lookup,
-                    horizons=horizon_list,
-                    as_of_utc=resolved_as_of,
-                    model_dir=resolved_model_dir,
-                    explanations_out=explanation_frames,
-                )
-                if not preds_df.empty:
-                    # Write-once: an issue time already scored (e.g. restored from the
-                    # persisted history) keeps its original forecast.
-                    total_preds_upserted += store.upsert_predictions(
-                        preds_df, validate=True, keep_existing=True
-                    )
+                city_obs_frames[city_id] = obs_frame
+                city_scoring_inputs[city_id] = (obs_frame, wx_df, cams_lookup)
         finally:
             if client_cm is not None:
                 client_cm.close()
+
+        # Assemble strictly causal regional PM2.5 features across active cities (>= 2 cities)
+        regional_by_city: dict[str, pd.DataFrame] = (
+            _assemble_regional_features(
+                city_obs_frames=city_obs_frames,
+                store=store,
+                as_of_utc=resolved_as_of,
+                target_source=target_source,
+                station_cfg=station_cfg,
+            )
+            if len(city_list) >= 2
+            else {}
+        )
+
+        # Reconcile previously issued predictions whose targets have realized by resolved_as_of
+        # so online Adaptive Conformal Inference (ACI) can adapt interval halfwidths.
+        pre_reconciled_df = store.reconcile_predictions_with_actuals(
+            aq_source="open_meteo_aq",
+            as_of_utc=resolved_as_of,
+            target_source=target_source,
+            min_stations=station_cfg.min_stations if station_cfg else 1,
+            aggregation=station_cfg.aggregation if station_cfg else "median",
+        )
+
+        for city_id in city_list:
+            obs_frame, wx_df, cams_lookup = city_scoring_inputs[city_id]
+            preds_df = _build_city_predictions(
+                hotspots=hotspots,
+                fire_coverage_start_utc=fire_coverage_start_utc,
+                city_latlon=city_coords.get(city_id),
+                city_id=city_id,
+                aq_actuals=obs_frame,
+                wx_df=wx_df,
+                cams_lookup=cams_lookup,
+                horizons=horizon_list,
+                as_of_utc=resolved_as_of,
+                model_dir=resolved_model_dir,
+                explanations_out=explanation_frames,
+                regional_df=regional_by_city.get(city_id),
+                recent_reconciled=pre_reconciled_df,
+            )
+            if not preds_df.empty:
+                # Write-once: an issue time already scored (e.g. restored from the
+                # persisted history) keeps its original forecast.
+                total_preds_upserted += store.upsert_predictions(
+                    preds_df, validate=True, keep_existing=True
+                )
 
         # Query full ledgers from DuckDB and reconcile delayed realized actuals
         all_predictions_df = store.query_predictions()

@@ -427,6 +427,16 @@ from CAMS and the latest measurement only.
         "th": "โมเดล LightGBM: แต่ละส่วนคือค่า SHAP ที่ LightGBM คำนวณเอง (TreeSHAP) ผลรวมตรงกับค่าพยากรณ์",
         "en": "LightGBM model: each part is the SHAP value computed by LightGBM itself (TreeSHAP); they sum to the forecast.",
     },
+    "why_model_hybrid": {
+        "th": (
+            "โมเดลผสม (Ridge + LightGBM): รวมผลจากสมการเชิงเส้นกับค่า SHAP ของต้นไม้ตัดสินใจที่ปรับแก้ส่วนต่าง"
+            " ผลรวมทุกส่วนตรงกับค่าพยากรณ์พอดี"
+        ),
+        "en": (
+            "Hybrid model (ridge + LightGBM): combines exact linear effects with scaled TreeSHAP"
+            " residual corrections; every part sums to the forecast."
+        ),
+    },
     "why_model_column": {
         "th": "โมเดลนี้ใช้ค่าจากแหล่งเดียวตรง ๆ จึงอธิบายได้ด้วยค่านั้นค่าเดียว",
         "en": "This model passes one input straight through, so that input is the whole explanation.",
@@ -561,6 +571,12 @@ _FIXED_FEATURE_LABELS: dict[str, tuple[str, str, str]] = {
     "cams_pm2_5_current": ("ค่า CAMS ตอนออกพยากรณ์", "CAMS value at issue time", "µg/m³"),
     "station_cams_bias_current": ("ส่วนต่างสถานี − CAMS ตอนนี้", "Station minus CAMS now", "µg/m³"),
     "station_cams_bias_roll_mean_24h": ("ส่วนต่างสถานี − CAMS เฉลี่ย 24 ชม.", "Station minus CAMS, 24 h average", "µg/m³"),
+    "regional_pm25_mean_t": ("ฝุ่นเฉลี่ยเมืองอื่นในภูมิภาค", "Regional PM2.5 average (other cities)", "µg/m³"),
+    "regional_pm25_max_t": ("ฝุ่นสูงสุดเมืองอื่นในภูมิภาค", "Regional PM2.5 peak (other cities)", "µg/m³"),
+    "pm25_diff_vs_regional_t": ("ส่วนต่างฝุ่นเมืองนี้กับภูมิภาค", "City minus regional PM2.5 average", "µg/m³"),
+    "north_basin_pm25_t": ("ฝุ่นเฉลี่ยแอ่งภาคเหนือ", "Northern basin PM2.5 average", "µg/m³"),
+    "north_basin_pm25_lag6": ("ฝุ่นแอ่งภาคเหนือเมื่อ 6 ชม. ก่อน", "Northern basin PM2.5, 6 h earlier", "µg/m³"),
+    "regional_pm25_change_6h": ("การเปลี่ยนแปลงฝุ่นภูมิภาคใน 6 ชม.", "Regional PM2.5 6 h change", "µg/m³"),
     "temperature_2m": ("อุณหภูมิ", "Temperature", "°C"),
     "relative_humidity_2m": ("ความชื้นสัมพัทธ์", "Relative humidity", "%"),
     "precipitation": ("ปริมาณฝน", "Rain", "mm"),
@@ -615,6 +631,9 @@ def feature_label(name: str, lang: str = "th") -> tuple[str, str]:
         return (f"จุดความร้อนในรัศมี {km} กม. (24 ชม.)", f"Hotspots within {km} km (24 h)")[i], ""
     if m := re.fullmatch(r"(hour|dow|month)_bkk(?:_sin|_cos)?", name):
         return _CYCLES[m.group(1)][i], ""
+    if name.startswith("city_is_"):
+        cname = city_name(name[len("city_is_"):], lang)
+        return (f"พื้นที่เมือง{cname}", f"City indicator: {cname}")[i], ""
     return name, ""
 
 

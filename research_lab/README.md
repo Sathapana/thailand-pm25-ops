@@ -14,6 +14,7 @@ A self-contained experimentation sandbox isolated from production (`src/pm25_ops
    - `01_optuna_tuning_resume.ipynb`: รัน Optuna hyperparameter tuning แบบ **disconnect-safe** (เก็บ SQLite study ไว้บน Google Drive กลับมาทำต่อได้ทันทีแม้ Colab ตัดการเชื่อมต่อ)
    - `02_gpu_multicity_and_dl.ipynb`: รันโมเดล Round-2 **GPU-accelerated** — Hybrid Stacking (`RidgeResidualHybridForecaster`), `persistence_delta` / `cams_residual` XGBoost CUDA, CatBoost GPU, PyTorch Residual MLP พร้อม chronological in-fold early stopping และ **Multi-City Pooled Training** พร้อมฟีเจอร์ระดับภูมิภาคข้ามเมือง (`add_causal_regional_features`) แบบ Zero Temporal Leakage
    - `03_7city_ablation_and_aci.ipynb` [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Sathapana/thailand-pm25-ops/blob/main/research_lab/notebooks/03_7city_ablation_and_aci.ipynb): รัน **7-City Ablation Study & Adaptive Conformal Inference (ACI) Validation** ครบทุกจังหวัดในประเทศไทย แยกผลลัพธ์ของ Multi-City Pooling, Causal Regional Features, Ridge+LGBM Hybrid และ Persistence-Delta Boosters พร้อมเปรียบเทียบ 90% coverage ระหว่าง Split Conformal vs ACI และสร้างคำตัดสิน Go/No-Go อัตโนมัติ (`ablation_7city_verdict.json`)
+   - `04_colab_train_and_publish.ipynb` [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Sathapana/thailand-pm25-ops/blob/main/research_lab/notebooks/04_colab_train_and_publish.ipynb): โน้ตบุ๊ก **Train + Fine-Tune + Regression-Guard + Safe HF Model Hub Publish** ครบทั้ง 7 จังหวัด รองรับ `pooled_ridge_plus_regional`, `pooled_ridge_lgbm_hybrid`, การคาลิเบรต ACI, และการโหลดพารามิเตอร์ Optuna (`OPTUNA_PARAMS_JSON`) โดยมีเกราะความปลอดภัย 3 ชั้น: **`DRY_RUN = True` เป็นค่าเริ่มต้น**, แยก **`HF_WRITE_TOKEN`** ออกจาก Read-only `HF_TOKEN`, และ **Per-`(City, Horizon)` Regression Guard** (`ALLOW_REGRESSION = False`) ป้องกันไม่ให้โมเดลที่ CV MAE แย่กว่าเขียนทับแชมเปียนปัจจุบันบน `PM25_MODEL_REPO` พร้อมตรวจ Zero-Pickle และบันทึก Audit Log (`publish_report.json` / `publish_comparison.csv`) ลง Google Drive
 2. **Colab Pro GPU Runtime (สำหรับ `02_gpu_multicity_and_dl.ipynb` และ arm5/arm6 ใน `03_7city_ablation_and_aci.ipynb`):**
    - ไปที่ `Runtime → Change runtime type → Hardware accelerator: GPU (T4 / L4 / A100)` ก่อนรัน
    - **หมายเหตุเรื่อง PyTorch (`torch`):** Google Colab GPU runtime ติดตั้ง `torch` รุ่นที่รองรับ CUDA มาให้ล่วงหน้าแล้ว จึงไม่จำเป็นต้องติดตั้งซ้ำใน `requirements-colab.txt` (ส่วน `xgboost` และ `catboost` จะถูกติดตั้งอัตโนมัติจาก `requirements-colab.txt`)
@@ -23,7 +24,9 @@ A self-contained experimentation sandbox isolated from production (`src/pm25_ops
 | Secret Name | Required? | Description / คำอธิบาย |
 |---|---|---|
 | `HF_DATASET_REPO` | Optional (ใช้ synthetic fallback ได้ถ้าไม่ใส่) | ชื่อ Hugging Face Dataset repo เช่น `Sathapana/thailand-pm25-data` |
-| `HF_TOKEN` | Optional (จำเป็นเฉพาะ private repo) | **Read-only** Hugging Face Access Token เท่านั้น! โค้ดใน `research_lab/` จะดึงข้อมูลอย่างเดียว (`pull_history`) และ **ไม่เคย push** กลับขึ้น Production dataset |
+| `HF_TOKEN` | Optional (จำเป็นเฉพาะ private repo) | **Read-only** Hugging Face Access Token สำหรับดึง Dataset (`pull_history`) และดึง Baseline Champions — โน้ตบุ๊ก `00`–`03` ไม่เคย push กลับขึ้น Hub |
+| `PM25_MODEL_REPO` *(fallback: `HF_MODEL_REPO`)* | Optional (จำเป็นเฉพาะ `04_colab_train_and_publish.ipynb`) | ชื่อ Hugging Face Model Hub repo เช่น `Sathapana/thailand-pm25-models` สำหรับดึง Baseline เพื่อทำ Regression Guard และเผยแพร่โมเดลใหม่ |
+| `HF_WRITE_TOKEN` | Optional (จำเป็นเฉพาะ `04` เมื่อตั้ง `DRY_RUN = False`) | **Write** Hugging Face Access Token แยกต่างหากสำหรับ Publish โมเดลขึ้น `PM25_MODEL_REPO` เท่านั้น (fallback ไปยัง `HF_TOKEN` หากไม่ได้ตั้งแยก) |
 
 ### Option B — Local Developer Machine
 ```powershell
@@ -51,7 +54,8 @@ MyDrive/pm25_research/
 ├── results/
 │   ├── leaderboard.csv        # ตารางผล CV ของทุกการทดลอง (append อัตโนมัติ)
 │   ├── ablation_7city_*.csv   # ตารางผล 7-City Ablation detail & summary พร้อม ACI coverage
-│   └── *.png / *.json         # กราฟ diagnostic, best Optuna params และ ablation_7city_verdict.json
+│   ├── publish_comparison.csv # ตารางเทียบ CV MAE เก่า vs ใหม่ และผล Regression Guard จาก Notebook 04
+│   └── *.png / *.json         # กราฟ diagnostic, best Optuna params, ablation_7city_verdict.json และ publish_report.json
 ├── optuna/
 │   └── studies.db             # SQLite storage สำหรับ resume Optuna ข้าม session
 └── mlruns/

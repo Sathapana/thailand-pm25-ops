@@ -407,6 +407,217 @@ class TestHourlyScoringJob:
         assert res.predictions_upserted > 0
         assert any("FIRMS fetch failed" in rec.message for rec in caplog.records)
 
+    def test_multicity_run_attaches_causal_regional_features_and_city_indicators(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import numpy as np
+
+        import pm25_ops.scoring.hourly_job as hj
+        from pm25_ops.features.regional import REGIONAL_FEATURE_COLUMNS
+        from pm25_ops.modeling.hub_registry import RegistryModel
+
+        cities = ["bangkok", "chiang_mai", "chiang_rai"]
+        city_indicator_cols = [f"city_is_{c}" for c in cities]
+        feature_cols = ["pm2_5_current", *REGIONAL_FEATURE_COLUMNS, *city_indicator_cols]
+        n_feat = len(feature_cols)
+
+        observed_frames: dict[str, pd.DataFrame] = {}
+
+        class _PooledRidgeProbeModel(RegistryModel):
+            def predict(self, df: pd.DataFrame) -> np.ndarray:
+                cid = str(self.metadata["city_id"])
+                if cid not in observed_frames or len(df) > len(observed_frames[cid]):
+                    observed_frames[cid] = df.copy()
+                return super().predict(df)
+
+        def _make_probe_model(
+            model_dir: Path | None, city_id: str, horizon_h: int
+        ) -> RegistryModel:
+            meta = {
+                "schema_version": 1,
+                "city_id": city_id,
+                "horizon_h": int(horizon_h),
+                "champion": "pooled_ridge_plus_regional",
+                "model_kind": "ridge",
+                "trained_at_utc": "2026-12-16T00:00:00+00:00",
+                "feature_columns": feature_cols,
+                "required_columns": ["pm2_5_current"],
+                "ridge": {
+                    "columns": feature_cols,
+                    "medians": [30.0] * n_feat,
+                    "mean": [0.0] * n_feat,
+                    "scale": [1.0] * n_feat,
+                    "coef": [0.5, 0.1, 0.05, 0.02, 0.05, 0.02, 0.01, 1.0, 2.0, 3.0],
+                    "intercept": 10.0,
+                },
+                "conformal": {"q80": 4.0, "q90": 6.0, "n_calib": 50},
+            }
+            return _PooledRidgeProbeModel(meta)
+
+        monkeypatch.setattr(hj, "load_registry_model", _make_probe_model)
+
+        ledger_dir = tmp_path / "regional_ledgers"
+        result = run_hourly_job(
+            cities=cities,
+            horizons=[6],
+            duckdb_path=tmp_path / "regional.duckdb",
+            ledger_dir=ledger_dir,
+            model_dir=tmp_path / "models",
+            synthetic_smoke=True,
+        )
+
+        assert result.predictions_upserted > 0
+        assert set(observed_frames.keys()) == set(cities)
+
+        for cid in cities:
+            scored = observed_frames[cid]
+            for reg_col in REGIONAL_FEATURE_COLUMNS:
+                assert reg_col in scored.columns
+                assert scored[reg_col].notna().all(), f"{cid} had NaN in {reg_col}"
+            for ind_col in city_indicator_cols:
+                expected_val = 1.0 if ind_col == f"city_is_{cid}" else 0.0
+                assert (scored[ind_col] == expected_val).all()
+
+        # Verify explanations saw exact regional & city_is_* features and sum to y_pred
+        expl = pd.read_parquet(ledger_dir / "explanations.parquet")
+        for cid in cities:
+            sub = expl[(expl["city_id"] == cid) & (expl["horizon_h"] == 6) & expl["in_model"]]
+            assert set(REGIONAL_FEATURE_COLUMNS).issubset(set(sub["feature"]))
+            assert set(city_indicator_cols).issubset(set(sub["feature"]))
+            assert not sub["imputed"].any()
+            total = float(sub["base_value"].iloc[0]) + float(sub["contribution"].sum())
+            assert total == pytest.approx(float(sub["y_pred"].iloc[0]), abs=1e-6)
+            ind_row = sub[sub["feature"] == f"city_is_{cid}"].iloc[0]
+            assert float(ind_row["feature_value"]) == pytest.approx(1.0)
+            other_ind = sub[
+                sub["feature"].isin([c for c in city_indicator_cols if c != f"city_is_{cid}"])
+            ]
+            assert (other_ind["feature_value"] == 0.0).all()
+
+    def test_online_aci_widens_intervals_when_reconciled_residuals_grow(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import numpy as np
+
+        import pm25_ops.scoring.hourly_job as hj
+        from pm25_ops.modeling.conformal import AdaptiveConformalInterval
+        from pm25_ops.modeling.hub_registry import RegistryModel
+
+        as_of = pd.Timestamp("2025-01-24T12:00:00Z")
+        aq_df, wx_df, cams_df = generate_synthetic_live_window(
+            "bangkok", as_of_utc=as_of, past_hours=72, forecast_hours=24
+        )
+        aq_actuals = aq_df[aq_df["timestamp_utc"] <= as_of].copy()
+        cams_lookup = cams_df.set_index("timestamp_utc")["cams_pm2_5_forecast"]
+
+        cal_residuals = [1.5, 2.0, 2.2, 2.5, 2.8, 3.0] * 10  # small initial calibration errors
+
+        class _AciRegistryModel(RegistryModel):
+            def effective_interval_halfwidths(
+                self,
+                recent_true: np.ndarray | None = None,
+                recent_pred: np.ndarray | None = None,
+            ) -> tuple[float, float]:
+                conf = self.metadata["conformal"]
+                if recent_true is None or recent_pred is None or len(recent_true) == 0:
+                    return float(conf["q80"]), float(conf["q90"])
+                aci80 = AdaptiveConformalInterval(alpha=0.20, gamma=0.05, window=168)
+                aci90 = AdaptiveConformalInterval(alpha=0.10, gamma=0.05, window=168)
+                aci80.residuals_.extend(cal_residuals)
+                aci90.residuals_.extend(cal_residuals)
+                for yt, yp in zip(recent_true, recent_pred, strict=True):
+                    aci80.update(float(yt), float(yp))
+                    aci90.update(float(yt), float(yp))
+                return float(aci80.current_radius()), float(aci90.current_radius())
+
+        aci_meta = {
+            "schema_version": 1,
+            "city_id": "bangkok",
+            "horizon_h": 6,
+            "champion": "persistence",
+            "model_kind": "column",
+            "source_columns": ["pm2_5_current"],
+            "feature_columns": ["pm2_5_current"],
+            "required_columns": ["pm2_5_current"],
+            "trained_at_utc": "2026-12-16T00:00:00+00:00",
+            "conformal": {
+                "q80": 2.5,
+                "q90": 3.0,
+                "n_calib": len(cal_residuals),
+                "aci": {"enabled": True, "gamma": 0.05, "cal_residuals": cal_residuals},
+            },
+        }
+        model_instance = _AciRegistryModel(aci_meta)
+        monkeypatch.setattr(
+            hj, "load_registry_model", lambda model_dir, city_id, horizon_h: model_instance
+        )
+
+        # 1. Baseline without reconciled history -> static conformal halfwidth (2.5)
+        preds_static = _build_city_predictions(
+            city_id="bangkok",
+            aq_actuals=aq_actuals,
+            wx_df=wx_df,
+            cams_lookup=cams_lookup,
+            horizons=(6,),
+            as_of_utc=as_of,
+            model_dir=tmp_path,
+            recent_reconciled=None,
+        )
+        static_halfwidth = (preds_static["y_pred_upper"] - preds_static["y_pred"]).median()
+        assert static_halfwidth == pytest.approx(2.5)
+
+        # 2. Growing reconciled residuals (<= as_of) -> online ACI widens intervals cleanly
+        ts_recent = pd.date_range(end=as_of, periods=30, freq="h", tz="UTC")
+        growing_reconciled = pd.DataFrame(
+            {
+                "city_id": "bangkok",
+                "horizon_h": 6,
+                "forecast_issue_time_utc": ts_recent - pd.Timedelta(hours=6),
+                "target_time_utc": ts_recent,
+                "y_pred": np.full(30, 30.0),
+                "y_actual": np.linspace(45.0, 75.0, 30),  # residuals grow from 15 to 45
+            }
+        )
+        preds_adapted = _build_city_predictions(
+            city_id="bangkok",
+            aq_actuals=aq_actuals,
+            wx_df=wx_df,
+            cams_lookup=cams_lookup,
+            horizons=(6,),
+            as_of_utc=as_of,
+            model_dir=tmp_path,
+            recent_reconciled=growing_reconciled,
+        )
+        adapted_halfwidth = (preds_adapted["y_pred_upper"] - preds_adapted["y_pred"]).median()
+        assert adapted_halfwidth > static_halfwidth * 3.0
+        assert (preds_adapted["y_pred_lower"] >= 0.0).all()
+        assert (preds_adapted["y_pred_lower"] <= preds_adapted["y_pred"]).all()
+        assert (preds_adapted["y_pred"] <= preds_adapted["y_pred_upper"]).all()
+
+        # 3. Future reconciled rows (> as_of) must be strictly ignored (causality)
+        future_only = growing_reconciled.copy()
+        future_only["target_time_utc"] = pd.date_range(
+            start=as_of + pd.Timedelta(hours=1), periods=30, freq="h", tz="UTC"
+        )
+        preds_future_ignored = _build_city_predictions(
+            city_id="bangkok",
+            aq_actuals=aq_actuals,
+            wx_df=wx_df,
+            cams_lookup=cams_lookup,
+            horizons=(6,),
+            as_of_utc=as_of,
+            model_dir=tmp_path,
+            recent_reconciled=future_only,
+        )
+        future_halfwidth = (
+            preds_future_ignored["y_pred_upper"] - preds_future_ignored["y_pred"]
+        ).median()
+        assert future_halfwidth == pytest.approx(static_halfwidth)
+
 
 class TestCityConfigAndAir4ThaiTLS:
     def test_open_meteo_reuses_config_load_cities(self, tmp_path: Path) -> None:

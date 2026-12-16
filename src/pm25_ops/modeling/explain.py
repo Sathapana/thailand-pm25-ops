@@ -9,6 +9,8 @@ Contributions are exact and additive for every model the hourly job serves:
   SHAP value of a linear model.
 * **LightGBM**: TreeSHAP values from LightGBM itself (``pred_contrib=True``), no extra
   dependency. For a CAMS-residual model the CAMS forecast enters as an ``cams_anchor`` term.
+* **Ridge + LightGBM hybrid**: exact linear contributions from Ridge plus ``shrinkage_weight``
+  times the residual booster's TreeSHAP values, with ``base_value = ridge_intercept + w * lgb_base``.
 * **Column models** (persistence, raw CAMS) and the **fallback blend**: the prediction is
   the source column or a fixed weighted sum, so each input's share is shown directly.
 
@@ -64,7 +66,7 @@ def feature_group(feature: str) -> str:
     f = feature.lower()
     if f in {"cams_anchor", CAMS_COL, "cams_pm2_5_current"}:
         return "cams"
-    if f.startswith(("pm2_5_", "station_cams_bias")):
+    if f.startswith(("pm2_5_", "station_cams_bias", "regional_pm25_", "north_basin_pm25_")) or f == "pm25_diff_vs_regional_t":
         return "recent_pm"
     if f.startswith(("fire_", "traj_")):
         return "fires"
@@ -175,6 +177,60 @@ def explain_registry_model(model: RegistryModel, df: pd.DataFrame) -> pd.DataFra
             imputed = np.hstack([imputed, np.zeros((n, 1), dtype=bool)])
             names = [*feats, "cams_anchor"]
         return _long_frame(names, values, contrib, base, imputed=imputed)
+
+    if kind == "ridge_lgbm_hybrid":
+        r = meta["ridge"]
+        ridge_cols = list(r["columns"])
+        xm = x.reindex(columns=ridge_cols).to_numpy(dtype=float)
+        missing_ridge = np.isnan(xm)
+        xf = np.where(missing_ridge, np.asarray(r["medians"], dtype=float), xm)
+        z = (xf - np.asarray(r["mean"], dtype=float)) / np.asarray(r["scale"], dtype=float)
+        ridge_contrib = z * np.asarray(r["coef"], dtype=float)
+        base = np.full(n, float(r["intercept"]), dtype=float)
+
+        hybrid = meta.get("hybrid") or {}
+        w = float(hybrid.get("shrinkage_weight", 0.0))
+        has_booster = bool(hybrid.get("has_residual_booster", False))
+
+        if has_booster and w > 0.0 and model.booster is not None and n > 0:
+            if hybrid.get("lgbm_columns"):
+                lgb_cols = list(hybrid["lgbm_columns"])
+            elif hasattr(model.booster, "feature_name"):
+                b_names = list(model.booster.feature_name())
+                lgb_cols = (
+                    b_names
+                    if b_names and all(c in feats or c in df.columns for c in b_names)
+                    else list(feats)
+                )
+            else:
+                lgb_cols = list(feats)
+
+            x_lgb = df.reindex(columns=lgb_cols).astype(float)
+            shap = np.asarray(model.booster.predict(x_lgb, pred_contrib=True), dtype=float)
+            if shap.ndim == 1:
+                shap = shap.reshape(n, -1)
+            lgb_contrib = w * shap[:, :-1]
+            lgb_base = w * shap[:, -1]
+            base = base + lgb_base
+
+            used_set = set(ridge_cols) | set(lgb_cols)
+            union_cols = [c for c in feats if c in used_set]
+            for c in (*ridge_cols, *lgb_cols):
+                if c not in union_cols:
+                    union_cols.append(c)
+
+            col_idx = {c: i for i, c in enumerate(union_cols)}
+            total_contrib = np.zeros((n, len(union_cols)), dtype=float)
+            for j, c in enumerate(ridge_cols):
+                total_contrib[:, col_idx[c]] += ridge_contrib[:, j]
+            for j, c in enumerate(lgb_cols):
+                total_contrib[:, col_idx[c]] += lgb_contrib[:, j]
+
+            values = df.reindex(columns=union_cols).astype(float).to_numpy(dtype=float)
+            imputed = np.isnan(values)
+            return _long_frame(union_cols, values, total_contrib, base, imputed=imputed)
+
+        return _long_frame(ridge_cols, xm, ridge_contrib, base, imputed=missing_ridge)
 
     raise ValueError(f"Unknown model_kind {kind!r}.")
 

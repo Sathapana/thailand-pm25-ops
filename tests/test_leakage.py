@@ -192,3 +192,76 @@ def test_seasonal_month_features_gated_on_short_histories() -> None:
     long_feat = build_features(long_df, horizon_h=6, include_target=False)
     assert (long_feat["month_bkk_sin"].abs() > 0.0).any()
     assert (long_feat["month_bkk_cos"].abs() > 0.0).any()
+
+
+def test_causal_regional_features_no_future_or_self_leakage() -> None:
+    """Perturbing future PM2.5 (> T) or self PM2.5 must never leak into regional aggregates."""
+    from pm25_ops.features.regional import (
+        REGIONAL_FEATURE_COLUMNS,
+        add_causal_regional_features,
+    )
+
+    cities = ("bangkok", "chiang_mai", "chiang_rai", "nan")
+    frames = [
+        generate_synthetic_bangkok_data(n_hours=96, seed=10 + idx, city_id=cid)[
+            ["city_id", "timestamp_utc", "pm2_5"]
+        ]
+        for idx, cid in enumerate(cities)
+    ]
+    pooled = pd.concat(frames, ignore_index=True)
+    timestamps = sorted(pooled["timestamp_utc"].unique())
+    cutoff_ts = timestamps[48]
+
+    # 1. Strict causality: mutating pm2_5 at t > T across all cities cannot alter t <= T
+    mutated_future = pooled.copy()
+    mutated_future.loc[mutated_future["timestamp_utc"] > cutoff_ts, "pm2_5"] = (
+        mutated_future.loc[mutated_future["timestamp_utc"] > cutoff_ts, "pm2_5"] * 50.0 + 999.0
+    )
+
+    orig_out = add_causal_regional_features(pooled)
+    future_out = add_causal_regional_features(mutated_future)
+
+    past_mask = orig_out["timestamp_utc"] <= cutoff_ts
+    pd.testing.assert_frame_equal(
+        orig_out.loc[past_mask, list(REGIONAL_FEATURE_COLUMNS)].reset_index(drop=True),
+        future_out.loc[past_mask, list(REGIONAL_FEATURE_COLUMNS)].reset_index(drop=True),
+        check_exact=True,
+    )
+
+    # 2. Strict leave-one-city-out: perturbing chiang_mai's own pm2_5 must NOT change its
+    #    other-city regional aggregates (mean, max, north_basin, lag6, change_6h)
+    mutated_self = pooled.copy()
+    self_mask = (mutated_self["city_id"] == "chiang_mai") & (
+        mutated_self["timestamp_utc"] == cutoff_ts
+    )
+    mutated_self.loc[self_mask, "pm2_5"] = mutated_self.loc[self_mask, "pm2_5"] + 500.0
+    self_out = add_causal_regional_features(mutated_self)
+
+    cm_orig = orig_out[
+        (orig_out["city_id"] == "chiang_mai") & (orig_out["timestamp_utc"] == cutoff_ts)
+    ].iloc[0]
+    cm_mut = self_out[
+        (self_out["city_id"] == "chiang_mai") & (self_out["timestamp_utc"] == cutoff_ts)
+    ].iloc[0]
+
+    other_only_cols = (
+        "regional_pm25_mean_t",
+        "regional_pm25_max_t",
+        "north_basin_pm25_t",
+        "north_basin_pm25_lag6",
+        "regional_pm25_change_6h",
+    )
+    for col in other_only_cols:
+        assert cm_mut[col] == pytest.approx(cm_orig[col], abs=1e-12), col
+    assert cm_mut["pm25_diff_vs_regional_t"] == pytest.approx(
+        cm_orig["pm25_diff_vs_regional_t"] + 500.0, abs=1e-12
+    )
+
+    # Meanwhile, another city at cutoff_ts MUST see chiang_mai's perturbation in its regional mean
+    bkk_orig = orig_out[
+        (orig_out["city_id"] == "bangkok") & (orig_out["timestamp_utc"] == cutoff_ts)
+    ].iloc[0]
+    bkk_mut = self_out[
+        (self_out["city_id"] == "bangkok") & (self_out["timestamp_utc"] == cutoff_ts)
+    ].iloc[0]
+    assert bkk_mut["regional_pm25_mean_t"] > bkk_orig["regional_pm25_mean_t"] + 100.0
