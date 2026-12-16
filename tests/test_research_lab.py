@@ -14,7 +14,14 @@ import numpy as np
 import pandas as pd
 import pytest
 import research_lab.src_exp as src_exp
-from research_lab.src_exp import drive_sync, gpu_models, models_exp
+from research_lab.src_exp import ablation, drive_sync, gpu_models, models_exp
+from research_lab.src_exp.ablation import (
+    ABLATION_DETAIL_COLUMNS,
+    ABLATION_SUMMARY_COLUMNS,
+    LightGBMDeltaForecaster,
+    compute_oof_aci_coverage_90,
+    run_7city_ablation,
+)
 from research_lab.src_exp.drive_sync import (
     WorkspacePaths,
     setup_workspace,
@@ -319,6 +326,9 @@ def test_models_exp_n_jobs_and_package_exports() -> None:
         "build_gpu_experimental_specs",
         "build_multicity_pooled_dataset",
         "evaluate_multicity_pooled",
+        "LightGBMDeltaForecaster",
+        "compute_oof_aci_coverage_90",
+        "run_7city_ablation",
     ):
         assert hasattr(src_exp, symbol)
 
@@ -982,3 +992,250 @@ def test_evaluate_multicity_pooled_with_regional_features_and_hybrid(
             assert reg_col in cols
         for cid in ("bangkok", "chiang_mai", "chiang_rai"):
             assert f"city_is_{cid}" in cols
+
+
+def test_lightgbm_delta_forecaster_early_stopping_and_fallback() -> None:
+    from pm25_ops.features.pipeline import TARGET_COL, build_features, select_trainable_rows
+
+    unfitted = LightGBMDeltaForecaster()
+    assert unfitted.params["objective"] == "huber"
+    assert unfitted.params["alpha"] == 5.0
+    assert unfitted.val_fraction == 0.15
+    with pytest.raises(RuntimeError, match="fitted"):
+        unfitted.predict(pd.DataFrame({"pm2_5_current": [15.0, 25.0]}))
+
+    raw = generate_synthetic_bangkok_data(n_hours=24 * 15, seed=88, city_id="bangkok")
+    feat = select_trainable_rows(build_features(raw, horizon_h=6, include_target=True))
+    train_df = feat.iloc[:220].reset_index(drop=True)
+    val_df = feat.iloc[220:260].reset_index(drop=True)
+
+    model = LightGBMDeltaForecaster(params={"n_estimators": 80})
+    model.fit(train_df, train_df[TARGET_COL])
+    preds = model.predict(val_df)
+
+    assert model._effective_mode == "persistence_delta"
+    assert model.best_iteration_ is not None and 1 <= model.best_iteration_ <= 80
+    assert preds.shape == (len(val_df),)
+    assert np.all(np.isfinite(preds))
+    assert np.all(preds >= 0.0)
+
+    # Small fold (len < 60) skips early stopping cleanly
+    small_model = LightGBMDeltaForecaster(params={"n_estimators": 30})
+    small_model.fit(train_df.iloc[:30], train_df[TARGET_COL].iloc[:30])
+    small_preds = small_model.predict(val_df.iloc[:10])
+    assert small_model.best_iteration_ == 30
+    assert small_preds.shape == (10,)
+    assert np.all(np.isfinite(small_preds)) and np.all(small_preds >= 0.0)
+
+    # Graceful fallback to direct mode when pm2_5_current is missing or all-NaN
+    X_no_anchor = train_df.drop(columns=["pm2_5_current"]).iloc[:80].reset_index(drop=True)
+    y_no_anchor = train_df[TARGET_COL].iloc[:80].to_numpy(dtype=float)
+    fb_missing = LightGBMDeltaForecaster(params={"n_estimators": 25})
+    fb_missing.fit(X_no_anchor, y_no_anchor)
+    assert fb_missing._effective_mode == "direct"
+    fb_preds = fb_missing.predict(val_df.drop(columns=["pm2_5_current"]))
+    assert fb_preds.shape == (len(val_df),)
+    assert np.all(np.isfinite(fb_preds)) and np.all(fb_preds >= 0.0)
+
+    X_nan_anchor = train_df.iloc[:80].copy()
+    X_nan_anchor["pm2_5_current"] = np.nan
+    fb_nan = LightGBMDeltaForecaster(params={"n_estimators": 25})
+    fb_nan.fit(X_nan_anchor, y_no_anchor)
+    assert fb_nan._effective_mode == "direct"
+    val_nan = val_df.copy()
+    val_nan["pm2_5_current"] = np.nan
+    fb_nan_preds = fb_nan.predict(val_nan)
+    assert np.all(np.isfinite(fb_nan_preds)) and np.all(fb_nan_preds >= 0.0)
+
+
+def test_compute_oof_aci_coverage_90_regime_shift_and_edge_cases() -> None:
+    # Empty folds -> all NaN
+    empty_res = compute_oof_aci_coverage_90([], [])
+    assert set(empty_res.keys()) == {
+        "split_coverage_90",
+        "split_mean_width_90",
+        "aci_coverage_90",
+        "aci_mean_width_90",
+    }
+    assert all(np.isnan(v) for v in empty_res.values())
+
+    # Mismatched fold lengths raise ValueError
+    with pytest.raises(ValueError, match="equal length"):
+        compute_oof_aci_coverage_90([np.array([1.0, 2.0])], [])
+
+    # Single-fold chronological 50/50 split
+    rng = np.random.default_rng(123)
+    y_pred_single = np.full(200, 40.0)
+    y_true_single = np.clip(y_pred_single + rng.normal(0.0, 4.0, size=200), 0.0, None)
+    single_res = compute_oof_aci_coverage_90([y_true_single], [y_pred_single], alpha=0.10, gamma=0.05)
+    assert 0.75 <= single_res["split_coverage_90"] <= 1.0
+    assert 0.75 <= single_res["aci_coverage_90"] <= 1.0
+    assert single_res["split_mean_width_90"] > 0.0
+    assert single_res["aci_mean_width_90"] > 0.0
+
+    # Regime-shift synthetic series:
+    # Fold 0 has tiny noise (std=1.5), Folds 1 & 2 jump to severe smoke-episode volatility (std=18.0).
+    # Static SplitConformal calibrates on Fold 0 and under-covers severely on Fold 1,
+    # while online ACI adapts alpha_t and rolling residuals to recover near-90% coverage.
+    rng_shift = np.random.default_rng(2025)
+    p0 = np.full(180, 50.0)
+    y0 = np.clip(p0 + rng_shift.normal(0.0, 1.5, size=180), 0.0, None)
+
+    p1 = np.full(260, 50.0)
+    y1 = np.clip(p1 + rng_shift.normal(0.0, 18.0, size=260), 0.0, None)
+
+    p2 = np.full(260, 50.0)
+    y2 = np.clip(p2 + rng_shift.normal(0.0, 18.0, size=260), 0.0, None)
+
+    shift_res = compute_oof_aci_coverage_90(
+        [y0, y1, y2], [p0, p1, p2], alpha=0.10, gamma=0.05
+    )
+    # On fold 1 (calibrated only on low-noise fold 0), static split under-covers badly;
+    # overall ACI should widen and achieve noticeably better coverage than static split.
+    assert shift_res["aci_coverage_90"] > shift_res["split_coverage_90"] + 0.10
+    assert shift_res["aci_coverage_90"] >= 0.80
+    assert shift_res["aci_mean_width_90"] > shift_res["split_mean_width_90"]
+
+    # Two-fold pure regime shift (fold 0 calm -> fold 1 volatile) shows dramatic gap
+    two_fold_shift = compute_oof_aci_coverage_90(
+        [y0, y1], [p0, p1], alpha=0.10, gamma=0.05
+    )
+    assert two_fold_shift["split_coverage_90"] < 0.35
+    assert two_fold_shift["aci_coverage_90"] >= 0.78
+    assert two_fold_shift["aci_mean_width_90"] > two_fold_shift["split_mean_width_90"] * 3.0
+
+
+def test_run_7city_ablation_multicity_skip_short_city_and_drive_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PM25_DRIVE_ROOT", raising=False)
+    monkeypatch.setattr(drive_sync, "is_colab", lambda: False)
+    # Force core-only 4 arms (no optional xgboost/catboost)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+
+    paths = setup_workspace(drive_subdir="pm25_ablation", local_root=tmp_path)
+    bkk = generate_synthetic_bangkok_data(n_hours=24 * 25, seed=301, city_id="bangkok")
+    cnx = generate_synthetic_bangkok_data(n_hours=24 * 25, seed=302, city_id="chiang_mai")
+    cri = generate_synthetic_bangkok_data(n_hours=24 * 25, seed=303, city_id="chiang_rai")
+    tiny = generate_synthetic_bangkok_data(n_hours=24, seed=304, city_id="tiny_city")
+
+    bkk.to_parquet(paths.processed_dir / "bangkok.parquet", index=False)
+    cnx.to_parquet(paths.processed_dir / "chiang_mai.parquet", index=False)
+    cri.to_parquet(paths.processed_dir / "chiang_rai.parquet", index=False)
+    tiny.to_parquet(paths.processed_dir / "tiny_city.parquet", index=False)
+
+    detail_df, summary_df = run_7city_ablation(
+        processed_dir=paths.processed_dir,
+        horizons=(6,),
+        use_gpu=False,
+        include_gpu_delta=True,
+        aci_gamma=0.05,
+        paths=paths,
+        experiment_group="ablation_smoke",
+        n_splits=3,
+    )
+
+    # 1. Exact schema contracts
+    assert list(detail_df.columns) == list(ABLATION_DETAIL_COLUMNS)
+    assert list(summary_df.columns) == list(ABLATION_SUMMARY_COLUMNS)
+
+    # 2. Short city skipped cleanly; 3 valid cities x 4 core arms = 12 detail rows, 4 summary rows
+    assert set(detail_df["city_id"]) == {"bangkok", "chiang_mai", "chiang_rai"}
+    expected_arms = {
+        "arm1_pooled_ridge_no_regional",
+        "arm2_pooled_ridge_plus_regional",
+        "arm3_pooled_ridge_lgbm_hybrid",
+        "arm4_pooled_lgbm_delta",
+    }
+    assert set(detail_df["arm_name"]) == expected_arms
+    assert len(detail_df) == 3 * 4
+    assert len(summary_df) == 4
+    assert set(detail_df["experiment_group"]) == {"ablation_smoke"}
+    assert set(detail_df["horizon_h"]) == {6}
+
+    # Regional feature flag isolation
+    arm1_rows = detail_df[detail_df["arm_name"] == "arm1_pooled_ridge_no_regional"]
+    other_rows = detail_df[detail_df["arm_name"] != "arm1_pooled_ridge_no_regional"]
+    assert (~arm1_rows["uses_regional_features"]).all()
+    assert other_rows["uses_regional_features"].all()
+
+    # 3. Exact production champion alignment against single-city run_benchmark on bangkok
+    single_bench = run_benchmark(
+        bkk,
+        city_id="bangkok",
+        horizon_h=6,
+        experiments=[],
+        include_production_baselines=True,
+        include_conformal=False,
+        paths=None,
+        n_splits=3,
+    )
+    expected_champ_row = single_bench.iloc[0]
+    bkk_rows = detail_df[detail_df["city_id"] == "bangkok"]
+    assert set(bkk_rows["prod_champ_name"]) == {str(expected_champ_row["model_name"])}
+    np.testing.assert_allclose(
+        bkk_rows["prod_champ_mae"].to_numpy(dtype=float),
+        float(expected_champ_row["cv_mae"]),
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        detail_df["delta_vs_prod_mae"].to_numpy(dtype=float),
+        detail_df["cv_mae"].to_numpy(dtype=float)
+        - detail_df["prod_champ_mae"].to_numpy(dtype=float),
+        atol=1e-12,
+    )
+    assert detail_df["beats_prod_mae"].tolist() == (
+        detail_df["cv_mae"] < detail_df["prod_champ_mae"]
+    ).tolist()
+
+    # Conformal metrics finite and bounded
+    assert np.all(
+        (detail_df["split_coverage_90"] >= 0.0) & (detail_df["split_coverage_90"] <= 1.0)
+    )
+    assert np.all(
+        (detail_df["aci_coverage_90"] >= 0.0) & (detail_df["aci_coverage_90"] <= 1.0)
+    )
+    assert np.all(detail_df["split_mean_width_90"] >= 0.0)
+    assert np.all(detail_df["aci_mean_width_90"] >= 0.0)
+
+    # 4. Summary aggregation invariants
+    assert (summary_df["n_cities"] == 3).all()
+    np.testing.assert_allclose(
+        summary_df["win_rate_mae"].to_numpy(dtype=float),
+        summary_df["n_cities_beat_prod"].to_numpy(dtype=float) / 3.0,
+        atol=1e-12,
+    )
+    expected_promo = (summary_df["win_rate_mae"] >= 0.70) & (summary_df["mean_delta_mae"] < 0.0)
+    assert summary_df["promotion_ready"].tolist() == expected_promo.tolist()
+
+    # 5. CSV export locally AND synced to Drive
+    for fname in ("ablation_7city_detail.csv", "ablation_7city_summary.csv"):
+        local_csv = paths.results_dir / fname
+        drive_csv = paths.drive_root / "results" / fname
+        assert local_csv.exists()
+        assert drive_csv.exists()
+    assert len(pd.read_csv(paths.drive_root / "results" / "ablation_7city_detail.csv")) == 12
+    assert len(pd.read_csv(paths.drive_root / "results" / "ablation_7city_summary.csv")) == 4
+
+    # 6. Optional GPU delta arms included when xgboost/catboost are available & include_gpu_delta=True
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name in {"xgboost", "catboost"} else None,
+    )
+    arms_with_gpu = ablation._build_ablation_arms(use_gpu=True, include_gpu_delta=True)
+    assert [a.name for a in arms_with_gpu] == [
+        "arm1_pooled_ridge_no_regional",
+        "arm2_pooled_ridge_plus_regional",
+        "arm3_pooled_ridge_lgbm_hybrid",
+        "arm4_pooled_lgbm_delta",
+        "arm5_pooled_xgb_delta_gpu",
+        "arm6_pooled_catboost_delta_gpu",
+    ]
+    arms_no_gpu = ablation._build_ablation_arms(use_gpu=True, include_gpu_delta=False)
+    assert [a.name for a in arms_no_gpu] == [
+        "arm1_pooled_ridge_no_regional",
+        "arm2_pooled_ridge_plus_regional",
+        "arm3_pooled_ridge_lgbm_hybrid",
+        "arm4_pooled_lgbm_delta",
+    ]

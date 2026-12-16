@@ -1,5 +1,10 @@
 """Experimental PM2.5 research package (sandboxed from ``src/pm25_ops``)."""
 
+from .ablation import (
+    LightGBMDeltaForecaster,
+    compute_oof_aci_coverage_90,
+    run_7city_ablation,
+)
 from .drive_sync import (
     WorkspacePaths,
     is_colab,
@@ -25,6 +30,7 @@ from .models_exp import build_experimental_specs
 __all__ = [
     "CatBoostForecaster",
     "ExperimentSpec",
+    "LightGBMDeltaForecaster",
     "PyTorchTimeSeriesForecaster",
     "RidgeResidualHybridForecaster",
     "WorkspacePaths",
@@ -34,10 +40,12 @@ __all__ = [
     "build_experimental_specs",
     "build_gpu_experimental_specs",
     "build_multicity_pooled_dataset",
+    "compute_oof_aci_coverage_90",
     "detect_gpu",
     "evaluate_multicity_pooled",
     "is_colab",
     "load_city_dataset",
+    "run_7city_ablation",
     "run_benchmark",
     "setup_workspace",
     "sync_hf_dataset_snapshot",
