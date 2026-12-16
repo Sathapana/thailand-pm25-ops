@@ -1,0 +1,52 @@
+# Default experiment configuration for research_lab (Google Colab & local runs)
+
+workspace:
+  drive_subdir: pm25_research
+  mount_drive: true
+
+data:
+  # Set via Colab Secret `HF_DATASET_REPO` or environment variable at runtime
+  hf_dataset_repo: ""
+  # Read-only sync only; never pushes to Hugging Face Hub
+  revision: null
+  force_refresh: false
+  cities:
+    - bangkok
+    - chiang_mai
+  horizons:
+    - 6
+    - 24
+
+evaluation:
+  n_splits: 3
+  include_production_baselines: true
+  include_conformal: true
+  conformal_alpha: 0.10
+  thresholds_ugm3:
+    thai_pcd_orange: 37.5
+    us_epa_red: 55.4
+    thai_pcd_red: 75.1
+
+optuna:
+  study_name: pm25_lgbm_huber
+  n_trials: 30
+  direction: minimize
+  metric: cv_mae
+  search_space:
+    objective:
+      - huber
+      - regression
+    alpha: [2.0, 15.0]
+    n_estimators: [80, 400]
+    learning_rate: [0.01, 0.15]
+    num_leaves: [15, 63]
+    min_child_samples: [10, 50]
+    subsample: [0.6, 1.0]
+    colsample_bytree: [0.6, 1.0]
+    reg_alpha: [0.0, 5.0]
+    reg_lambda: [0.0, 10.0]
+
+promotion_gates:
+  require_beat_prod_champion: true
+  min_conformal_coverage_90: 0.85
+  require_golden_events_pass: true

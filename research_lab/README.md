@@ -1,0 +1,81 @@
+# PM2.5 Research Lab (`research_lab/`)
+
+พื้นที่ทดลองวิจัยโมเดลและฟีเจอร์สำหรับระบบพยากรณ์ค่าฝุ่น PM2.5 รายชั่วโมง (Bangkok & Chiang Mai) ที่แยกออกจากโค้ด Production (`src/pm25_ops/`) อย่างชัดเจน รองรับทั้ง **Google Colab + Google Drive** และการทำงานแบบ **Local Offline**
+
+A self-contained experimentation sandbox isolated from production (`src/pm25_ops/`). Every candidate model or feature transform is evaluated on the **exact same expanding-window CV folds**, **exceedance thresholds (`37.5` & `75.1 µg/m³`)**, and **90% Split Conformal coverage** used in production.
+
+---
+
+## 1. Quickstart (เริ่มต้นใช้งาน)
+
+### Option A — Google Colab (แนะนำ / Recommended)
+1. เปิด Notebook ใน `research_lab/notebooks/`:
+   - `00_colab_starter_benchmark.ipynb`: Auto-mount Google Drive, ซิงก์ dataset snapshot แบบ read-only จาก Hugging Face Hub, และรัน benchmark เทียบกับ Production Baselines ทั้งหมด
+   - `01_optuna_tuning_resume.ipynb`: รัน Optuna hyperparameter tuning แบบ **disconnect-safe** (เก็บ SQLite study ไว้บน Google Drive กลับมาทำต่อได้ทันทีแม้ Colab ตัดการเชื่อมต่อ)
+2. ตั้งค่า **Colab Secrets** (ไอคอนรูปกุญแจทางซ้ายใน Colab) ก่อนรัน:
+
+| Secret Name | Required? | Description / คำอธิบาย |
+|---|---|---|
+| `HF_DATASET_REPO` | Optional (ใช้ synthetic fallback ได้ถ้าไม่ใส่) | ชื่อ Hugging Face Dataset repo เช่น `Sathapana/thailand-pm25-data` |
+| `HF_TOKEN` | Optional (จำเป็นเฉพาะ private repo) | **Read-only** Hugging Face Access Token เท่านั้น! โค้ดใน `research_lab/` จะดึงข้อมูลอย่างเดียว (`pull_history`) และ **ไม่เคย push** กลับขึ้น Production dataset |
+
+### Option B — Local Developer Machine
+```powershell
+pip install -e ".[dev]"
+pip install -r research_lab/requirements-colab.txt
+pytest tests/test_research_lab.py -v
+```
+
+เมื่อรันแบบ Local (ไม่ใช่ Colab) `setup_workspace()` จะไม่พยายาม mount `/content/drive` แต่จะ fallback ไปใช้ `<local_root>/.drive_mock/pm25_research` (หรือโฟลเดอร์ที่ระบุใน env var `PM25_DRIVE_ROOT`) อัตโนมัติ
+
+---
+
+## 2. Google Drive Folder Layout (โครงสร้างโฟลเดอร์บน Google Drive)
+
+เมื่อเรียก `paths = setup_workspace(drive_subdir="pm25_research")` ระบบจะสร้างโครงสร้างต่อไปนี้บน Google Drive (`/content/drive/MyDrive/pm25_research/`):
+
+```text
+MyDrive/pm25_research/
+├── datasets/
+│   ├── pm25_ops.duckdb        # Read-only snapshot ของ DuckDB history จาก HF Hub
+│   └── snapshot_meta.json     # เก็บ repo_id, revision SHA, synced_at_utc สำหรับ cache hit
+├── processed/
+│   ├── bangkok.parquet        # ตารางรายชั่วโมงพร้อมฟีเจอร์ตั้งต้น
+│   └── chiang_mai.parquet
+├── results/
+│   ├── leaderboard.csv        # ตารางผล CV ของทุกการทดลอง (append อัตโนมัติ)
+│   └── *.png / *.json         # กราฟ diagnostic และ best Optuna params
+├── optuna/
+│   └── studies.db             # SQLite storage สำหรับ resume Optuna ข้าม session
+└── mlruns/
+    └── mlflow.db              # SQLite MLflow tracking store บน Drive
+```
+
+---
+
+## 3. Reusable Python API (`research_lab/src_exp/`)
+
+- `src_exp.drive_sync`:
+  - `setup_workspace(drive_subdir="pm25_research", local_root=".", mount_drive=True) -> WorkspacePaths`
+  - `sync_hf_dataset_snapshot(paths, hf_dataset_repo, hf_token=None, revision=None, force_refresh=False, cities=None) -> dict`
+  - `sync_results_to_drive(paths) -> list[str]`
+- `src_exp.eval_harness`:
+  - `ExperimentSpec(name, model_factory=None, feature_fn=None, notes="")`
+  - `load_city_dataset(processed_dir, city_id) -> pd.DataFrame`
+  - `run_benchmark(df, city_id, horizon_h, experiments=(), include_production_baselines=True, include_conformal=True, paths=None, experiment_group="default") -> pd.DataFrame`
+- `src_exp.features_exp`:
+  - `add_experimental_features(df, horizon_h) -> pd.DataFrame` (strictly causal — zero future leakage)
+- `src_exp.models_exp`:
+  - `build_experimental_specs() -> list[ExperimentSpec]`
+
+---
+
+## 4. Promotion Workflow Back to Production (`src/pm25_ops/`)
+
+ห้ามนำโค้ดทดลองใน `research_lab/` ไปรันใน Production โดยตรง ให้ย้ายเฉพาะสิ่งที่ผ่านเกณฑ์ผ่าน Pull Request ตามลำดับนี้:
+
+1. **Beats Production Champion**: ตรวจสอบใน `results/leaderboard.csv` ว่า `beats_prod_champion == True` (`delta_vs_prod_champion_mae < 0`) และ Exceedance F1 (`37.5` / `75.1 µg/m³`) ไม่ถดถอย
+2. **Calibration Check**: ตรวจสอบ `conformal_coverage_90` ใกล้เคียงเป้าหมาย `~0.90` (`>= 0.85`)
+3. **Strict Causality Audit**: ยืนยันว่าฟีเจอร์ใหม่ไม่ใช้ข้อมูลอนาคต (`> t`) โดยเพิ่ม unit test แบบ mutating future rows
+4. **Golden Events Replay**: ทดสอบย้อนหลังผ่าน `pm25_ops.modeling.golden_events.evaluate_golden_events()` ทั้งเหตุการณ์ฝุ่นวิกฤตและ hard-negative washout/holiday
+5. **Port via PR**: ย้ายฟีเจอร์ไปที่ `src/pm25_ops/features/pipeline.py` หรือพารามิเตอร์โมเดลไปที่ `src/pm25_ops/modeling/train.py` พร้อมรัน `pytest` และ `ruff check` ให้ผ่านทั้งหมด

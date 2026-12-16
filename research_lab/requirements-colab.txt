@@ -1,0 +1,9 @@
+# Extra research-only dependencies for Google Colab / Jupyter experiments.
+# Core pipeline dependencies (lightgbm, duckdb, pandas, pyarrow, scikit-learn,
+# huggingface_hub, mlflow, pyyaml, holidays) are installed via `pip install -e .`.
+
+optuna>=3.6.0,<5
+matplotlib>=3.9.0,<4
+seaborn>=0.13.0,<1
+shap>=0.46.0,<1
+ipywidgets>=8.1.0,<9
