@@ -127,6 +127,45 @@ MIN_WIN_RATE = 0.70
 MAX_F1_DROP = 0.02
 MIN_ACI_COVERAGE = 0.85
 
+# Per-city adoption gates. Picking the best of several arms on the same folds that score
+# it (winner's curse) makes small gains look real, so a per-city switch must also beat
+# production in every evaluation fold and pass a one-sided paired block-bootstrap test
+# whose level is Bonferroni-corrected for the number of arms compared for that city.
+MIN_GAIN_MAE = 0.05
+PER_CITY_ALPHA = 0.05
+MIN_FOLD_WIN_FRAC = 1.0
+BOOTSTRAP_BLOCK_HOURS = 24
+BOOTSTRAP_REPS = 2000
+
+RECOMMENDATION_COLUMNS: tuple[str, ...] = (
+    "city_id",
+    "horizon_h",
+    "prod_champ_name",
+    "prod_champ_mae",
+    "n_arms_compared",
+    "best_arm",
+    "best_arm_mae",
+    "gain_mae",
+    "gain_pct",
+    "best_arm_folds_won",
+    "best_arm_p_value",
+    "best_arm_blocked_by",
+    "p_threshold",
+    "n_folds",
+    "confirmed_arm",
+    "confirmed_gain_mae",
+    "confirmed_p_value",
+    "recommendation",
+)
+
+VERDICTS: tuple[str, ...] = (
+    "GO_PROMOTE",
+    "CONDITIONAL_GO",
+    "PER_CITY_ONLY",
+    "NO_GO",
+    "HOLD_SYNTHETIC_DATA",
+)
+
 
 def is_level_column(col: str) -> bool:
     """Return True for PM2.5 level features that are safe to ``log1p``-transform."""
@@ -740,31 +779,228 @@ def summarize_improvement(detail_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)[list(IMPROVE_SUMMARY_COLUMNS)].reset_index(drop=True)
 
 
-def recommend_per_city(detail_df: pd.DataFrame, min_gain_mae: float = 0.05) -> pd.DataFrame:
-    """Per ``(city, horizon)``: the best arm if it beats production by ``min_gain_mae``."""
+def paired_block_bootstrap_pvalue(
+    loss_diff: np.ndarray,
+    *,
+    block_len: int = BOOTSTRAP_BLOCK_HOURS,
+    n_boot: int = BOOTSTRAP_REPS,
+    seed: int = 0,
+) -> float:
+    """One-sided p-value for ``H0: mean(loss_diff) <= 0`` (no improvement).
+
+    ``loss_diff`` is the time-ordered per-hour loss of production minus that of the arm,
+    so a positive mean means the arm is better. Hourly forecast errors are strongly
+    autocorrelated, which makes an i.i.d. test far too confident; a circular moving-block
+    bootstrap of the centred differences keeps that dependence. Returns ``1.0`` when there
+    is nothing to test or the observed mean gain is not positive.
+    """
+    d = np.asarray(loss_diff, dtype=float)
+    d = d[np.isfinite(d)]
+    n = int(d.size)
+    if n < 2:
+        return 1.0
+    observed = float(d.mean())
+    if observed <= 0.0:
+        return 1.0
+    L = int(min(max(1, block_len), n))
+    n_blocks = math.ceil(n / L)
+    rng = np.random.default_rng(seed)
+    starts = rng.integers(0, n, size=(int(n_boot), n_blocks))
+    idx = ((starts[:, :, None] + np.arange(L)) % n).reshape(int(n_boot), -1)[:, :n]
+    boot_means = (d - observed)[idx].mean(axis=1)
+    return float((1 + np.count_nonzero(boot_means >= observed)) / (int(n_boot) + 1))
+
+
+def _arm_evidence(
+    grp_oof: pd.DataFrame,
+    arm: str,
+    *,
+    block_len: int,
+    n_boot: int,
+    seed: int,
+) -> tuple[int, int, float]:
+    """``(folds_won, n_folds, p_value)`` of ``arm`` vs production on evaluation rows."""
+    df = grp_oof.sort_values("target_time_utc", kind="mergesort")
+    y = df["y_true"].to_numpy(dtype=float)
+    p_arm = df[arm].to_numpy(dtype=float)
+    p_prod = df["prod_champion"].to_numpy(dtype=float)
+    ok = np.isfinite(y) & np.isfinite(p_arm) & np.isfinite(p_prod)
+    diff = np.abs(y - p_prod) - np.abs(y - p_arm)
+    folds = df["fold_id"].to_numpy()
+    fold_ids = sorted(pd.unique(folds[ok]))
+    won = sum(1 for f in fold_ids if float(diff[ok & (folds == f)].mean()) > 0.0)
+    p_val = paired_block_bootstrap_pvalue(diff[ok], block_len=block_len, n_boot=n_boot, seed=seed)
+    return won, len(fold_ids), p_val
+
+
+def recommend_per_city(
+    detail_df: pd.DataFrame,
+    oof_df: pd.DataFrame,
+    *,
+    min_gain_mae: float = MIN_GAIN_MAE,
+    alpha: float = PER_CITY_ALPHA,
+    min_fold_win_frac: float = MIN_FOLD_WIN_FRAC,
+    block_hours: int = BOOTSTRAP_BLOCK_HOURS,
+    n_boot: int = BOOTSTRAP_REPS,
+    max_f1_drop: float = MAX_F1_DROP,
+    min_aci_coverage: float = MIN_ACI_COVERAGE,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Per ``(city, horizon)``: adopt an arm only if its gain survives the selection.
+
+    ``best_arm`` is the naive pick (lowest evaluation MAE among all arms), reported for
+    transparency. Because it was chosen as the best of ``n_arms_compared`` on the very
+    folds that score it, its gain is optimistic. An arm is only *confirmed* when all of
+    these hold for that city and horizon:
+
+    * MAE gain over the production champion ``>= min_gain_mae``;
+    * it beats production in at least ``min_fold_win_frac`` of the evaluation folds;
+    * paired block bootstrap (blocks of ``max(block_hours, 2 * horizon)`` hours) rejects
+      "no improvement" at ``alpha / n_arms_compared`` (Bonferroni over the arms compared);
+    * Orange-alert F1@37.5 drops by no more than ``max_f1_drop`` and ACI 90% coverage is
+      at least ``min_aci_coverage``.
+
+    ``confirmed_arm`` is the lowest-MAE arm that passes; ``recommendation`` is that arm or
+    ``keep_production``. ``best_arm_blocked_by`` lists the gates the naive pick failed.
+    """
     if detail_df.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=list(RECOMMENDATION_COLUMNS))
     rows: list[dict[str, Any]] = []
     for (city, h), grp in detail_df.groupby(["city_id", "horizon_h"], sort=True):
-        best = grp.sort_values(["cv_mae", "arm_name"]).iloc[0]
-        gain = -float(best["delta_vs_prod_mae"])
-        adopt = bool(np.isfinite(gain) and gain >= min_gain_mae)
+        grp = grp.sort_values(["cv_mae", "arm_name"], kind="mergesort")
+        city_oof = oof_df[(oof_df["city_id"] == city) & (oof_df["horizon_h"] == h)]
+        n_arms = int(len(grp))
+        p_threshold = float(alpha) / max(1, n_arms)
+        block_len = max(int(block_hours), 2 * int(h))
+
+        checked: list[dict[str, Any]] = []
+        for _, arm_row in grp.iterrows():
+            arm = str(arm_row["arm_name"])
+            gain = -float(arm_row["delta_vs_prod_mae"])
+            if arm in city_oof.columns and not city_oof.empty:
+                won, n_folds, p_val = _arm_evidence(
+                    city_oof, arm, block_len=block_len, n_boot=n_boot, seed=seed
+                )
+            else:
+                won, n_folds, p_val = 0, 0, 1.0
+            d_f1 = float(arm_row["delta_vs_prod_f1_37_5"])
+            cov = float(arm_row["aci_coverage_90"])
+            blocked: list[str] = []
+            if not (np.isfinite(gain) and gain >= min_gain_mae):
+                blocked.append(f"gain<{min_gain_mae:g}")
+            if n_folds == 0 or won < math.ceil(min_fold_win_frac * n_folds - 1e-9):
+                blocked.append(f"folds {won}/{n_folds}")
+            if not p_val < p_threshold:
+                blocked.append(f"p={p_val:.3f}>={p_threshold:.4f}")
+            if np.isfinite(d_f1) and d_f1 < -max_f1_drop:
+                blocked.append(f"dF1={d_f1:+.3f}")
+            if np.isfinite(cov) and cov < min_aci_coverage:
+                blocked.append(f"aci={cov:.3f}")
+            checked.append(
+                {
+                    "arm": arm,
+                    "mae": float(arm_row["cv_mae"]),
+                    "gain": gain,
+                    "won": won,
+                    "n_folds": n_folds,
+                    "p": p_val,
+                    "blocked": blocked,
+                }
+            )
+
+        best = checked[0]
+        confirmed = next((c for c in checked if not c["blocked"]), None)
+        prod_mae = float(grp["prod_champ_mae"].iloc[0])
         rows.append(
             {
                 "city_id": city,
                 "horizon_h": int(h),
-                "prod_champ_name": best["prod_champ_name"],
-                "prod_champ_mae": float(best["prod_champ_mae"]),
-                "best_arm": best["arm_name"],
-                "best_arm_mae": float(best["cv_mae"]),
-                "gain_mae": gain,
-                "gain_pct": 100.0 * gain / float(best["prod_champ_mae"])
-                if best["prod_champ_mae"]
-                else float("nan"),
-                "recommendation": best["arm_name"] if adopt else "keep_production",
+                "prod_champ_name": grp["prod_champ_name"].iloc[0],
+                "prod_champ_mae": prod_mae,
+                "n_arms_compared": n_arms,
+                "best_arm": best["arm"],
+                "best_arm_mae": best["mae"],
+                "gain_mae": best["gain"],
+                "gain_pct": 100.0 * best["gain"] / prod_mae if prod_mae else float("nan"),
+                "best_arm_folds_won": best["won"],
+                "best_arm_p_value": best["p"],
+                "best_arm_blocked_by": "; ".join(best["blocked"]),
+                "p_threshold": p_threshold,
+                "n_folds": best["n_folds"],
+                "confirmed_arm": confirmed["arm"] if confirmed else None,
+                "confirmed_gain_mae": confirmed["gain"] if confirmed else float("nan"),
+                "confirmed_p_value": confirmed["p"] if confirmed else float("nan"),
+                "recommendation": confirmed["arm"] if confirmed else "keep_production",
             }
         )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=list(RECOMMENDATION_COLUMNS))
+
+
+def decide_verdict(
+    summary_df: pd.DataFrame,
+    recommendations: pd.DataFrame,
+    *,
+    horizons: Sequence[int],
+    synthetic: bool = False,
+) -> dict[str, Any]:
+    """Map the study tables to one of :data:`VERDICTS`.
+
+    * ``GO_PROMOTE``: some arm is ``promotion_ready`` on every horizon.
+    * ``CONDITIONAL_GO``: some arm is ``promotion_ready`` on at least one horizon.
+    * ``PER_CITY_ONLY``: no fleet-wide pass, but at least one ``(city, horizon)`` has a
+      ``confirmed_arm`` (gain that survives the fold and selection-corrected tests).
+    * ``NO_GO``: otherwise. Naive best-of-arms gains alone never earn ``PER_CITY_ONLY``.
+    """
+    hs = [int(h) for h in horizons]
+    ready_by_h: dict[str, list[str]] = {}
+    for h in hs:
+        rows = summary_df[(summary_df["horizon_h"] == h) & summary_df["promotion_ready"]]
+        ready_by_h[str(h)] = sorted(rows["arm_name"].astype(str))
+    ready_all = sorted(set.intersection(*(set(v) for v in ready_by_h.values()))) if hs else []
+    recs = (
+        recommendations
+        if not recommendations.empty
+        else pd.DataFrame(columns=list(RECOMMENDATION_COLUMNS))
+    )
+    adopt = recs[recs["recommendation"] != "keep_production"]
+    naive = recs[pd.to_numeric(recs["gain_mae"], errors="coerce") >= MIN_GAIN_MAE]
+    unconfirmed = int(len(naive)) - int(len(adopt))
+
+    if synthetic:
+        verdict = "HOLD_SYNTHETIC_DATA"
+        reason = "Synthetic fallback data; configure HF_DATASET_REPO and re-run."
+    elif ready_all:
+        verdict = "GO_PROMOTE"
+        reason = f"Arms passing every fleet-wide gate on all horizons {hs}: {ready_all}."
+    elif any(ready_by_h.values()):
+        verdict = "CONDITIONAL_GO"
+        reason = f"Fleet-wide gate passed on some horizons only: {ready_by_h}."
+    elif not adopt.empty:
+        verdict = "PER_CITY_ONLY"
+        reason = (
+            f"No arm passes the fleet-wide gate; {len(adopt)}/{len(recs)} (city, horizon) "
+            "pairs have a gain confirmed in every fold and by a Bonferroni-corrected block "
+            "bootstrap. Add only those arms as train_champion candidates."
+        )
+    else:
+        verdict = "NO_GO"
+        reason = "No arm passes the fleet-wide gate and no per-city gain survives the checks"
+        if unconfirmed > 0:
+            reason += (
+                f" ({unconfirmed} naive best-of-arm gains >= {MIN_GAIN_MAE:g} ug/m^3 were "
+                "rejected as selection noise)"
+            )
+        reason += "."
+    return {
+        "verdict": verdict,
+        "reason": reason,
+        "promotion_ready_by_horizon": ready_by_h,
+        "recommended_arms_all_horizons": ready_all,
+        "n_pairs": int(len(recs)),
+        "n_naive_gains": int(len(naive)),
+        "n_confirmed": int(len(adopt)),
+        "per_city_adopt": adopt.reset_index(drop=True),
+    }
 
 
 @dataclass
@@ -794,6 +1030,9 @@ def run_improvement_study(
     include_hybrid: bool = True,
     lgbm_params: dict[str, Any] | None = None,
     min_target_hours: int = 24 * 21,
+    min_gain_mae: float = MIN_GAIN_MAE,
+    per_city_alpha: float = PER_CITY_ALPHA,
+    bootstrap_reps: int = BOOTSTRAP_REPS,
     paths: WorkspacePaths | None = None,
     experiment_group: str = "round4_improve",
 ) -> ImprovementResult:
@@ -858,8 +1097,10 @@ def run_improvement_study(
     )
     summary = summarize_improvement(detail)
     weights = pd.DataFrame(weight_rows, columns=list(WEIGHT_COLUMNS))
-    recs = recommend_per_city(detail)
     oof = pd.concat(oof_parts, ignore_index=True) if oof_parts else pd.DataFrame()
+    recs = recommend_per_city(
+        detail, oof, min_gain_mae=min_gain_mae, alpha=per_city_alpha, n_boot=bootstrap_reps
+    )
 
     if paths is not None:
         paths.results_dir.mkdir(parents=True, exist_ok=True)
@@ -879,13 +1120,17 @@ __all__ = [
     "IMPROVE_DETAIL_COLUMNS",
     "IMPROVE_SUMMARY_COLUMNS",
     "NEW_POOLED_ARMS",
+    "RECOMMENDATION_COLUMNS",
+    "VERDICTS",
     "ImprovementResult",
     "LogRidgeLGBMHybrid",
     "WeightedPooledRidge",
     "combine_history",
+    "decide_verdict",
     "evaluate_city_horizon",
     "fit_convex_weights",
     "is_level_column",
+    "paired_block_bootstrap_pvalue",
     "recency_weights",
     "recommend_per_city",
     "run_improvement_study",

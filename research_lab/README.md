@@ -96,6 +96,8 @@ MyDrive/pm25_research/
   - `LogRidgeLGBMHybrid(ridge_kwargs, lgbm_params=None)`: the weighted Ridge plus a LightGBM residual stage whose rounds and shrinkage come from a chronological inner tail
   - `fit_convex_weights(pred_matrix, y_true, shrinkage=0.2)` / `combine_history(...)`: NNLS convex ensemble fitted only on earlier folds' rows whose `target_time_utc` precedes the current fold (zero leakage)
   - `run_improvement_study(processed_dir, cities=None, horizons=(6, 24), n_splits=4, warmup_folds=1, ...) -> ImprovementResult` (`detail`, `summary`, `weights`, `recommendations`, `oof`, `skipped`): scores every arm against the exact production champion (best of the 8 `train_champion` candidates) on identical evaluation folds and writes `improve_*.csv` + `improve_oof.parquet` to Drive
+  - `recommend_per_city(detail, oof, min_gain_mae=0.05, alpha=0.05, ...)`: adopts a per-city arm only when its gain is >= `min_gain_mae`, it beats production in every evaluation fold, a paired moving-block bootstrap (24 h or 2x horizon blocks) rejects "no improvement" at `alpha / n_arms` (Bonferroni), and F1@37.5 / ACI coverage stay within the guards; `best_arm` (naive pick) and `best_arm_blocked_by` show why a best-of-arms gain was rejected
+  - `decide_verdict(summary, recommendations, horizons=..., synthetic=False)`: maps the study to `GO_PROMOTE` / `CONDITIONAL_GO` / `PER_CITY_ONLY` / `NO_GO` / `HOLD_SYNTHETIC_DATA`; naive best-of-arms gains alone never earn `PER_CITY_ONLY`
 
 ---
 
