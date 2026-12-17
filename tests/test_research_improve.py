@@ -13,12 +13,16 @@ from research_lab.src_exp.improve import (
     ENSEMBLE_ARMS,
     IMPROVE_DETAIL_COLUMNS,
     IMPROVE_SUMMARY_COLUMNS,
+    RECOMMENDATION_COLUMNS,
     WeightedPooledRidge,
     _FoldOOF,
     combine_history,
+    decide_verdict,
     fit_convex_weights,
     is_level_column,
+    paired_block_bootstrap_pvalue,
     recency_weights,
+    recommend_per_city,
     run_improvement_study,
     summarize_improvement,
 )
@@ -186,3 +190,146 @@ def test_run_improvement_study_end_to_end(tmp_path: Path, monkeypatch: pytest.Mo
 
     # Summary is reproducible from detail rows.
     pd.testing.assert_frame_equal(res.summary, summarize_improvement(res.detail))
+
+    # Per-city recommendations carry the selection-aware evidence.
+    assert list(res.recommendations.columns) == list(RECOMMENDATION_COLUMNS)
+    assert len(res.recommendations) == 3
+    assert (res.recommendations["p_threshold"] < 0.05).all()
+    adopted = res.recommendations["recommendation"] != "keep_production"
+    assert (res.recommendations.loc[adopted, "confirmed_p_value"] < 0.05 / 6).all()
+
+
+def test_block_bootstrap_pvalue_respects_sign_and_autocorrelation() -> None:
+    rng = np.random.default_rng(1)
+    assert paired_block_bootstrap_pvalue(np.full(10, -1.0)) == 1.0
+    assert paired_block_bootstrap_pvalue(np.array([1.0])) == 1.0
+    assert paired_block_bootstrap_pvalue(1.0 + rng.normal(0, 1, 1000)) < 0.01
+    assert paired_block_bootstrap_pvalue(rng.normal(0, 1, 1000) - 0.2) == 1.0
+
+    # A small gain riding on day-long error regimes: hourly i.i.d. resampling is fooled,
+    # 24 h blocks are not.
+    day_shift = rng.normal(0, 2.0, 40)
+    regimes = np.repeat(day_shift - day_shift.mean(), 24)
+    d = 0.4 + regimes + rng.normal(0, 0.3, regimes.size)
+    p_iid = paired_block_bootstrap_pvalue(d, block_len=1)
+    p_block = paired_block_bootstrap_pvalue(d, block_len=24)
+    assert p_iid < 0.01 < p_block
+
+
+def _synthetic_city_tables(
+    gains_by_arm: dict[str, np.ndarray], fold_ids: np.ndarray, rng: np.random.Generator
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """OOF + detail tables where ``|err_prod| - |err_arm| == gains_by_arm[arm]`` exactly."""
+    n = fold_ids.size
+    y = 30.0 + rng.normal(0, 5, n)
+    err_prod = 5.0 + rng.uniform(0, 1, n)
+    oof = pd.DataFrame(
+        {
+            "city_id": "bangkok",
+            "horizon_h": 6,
+            "fold_id": fold_ids,
+            "target_time_utc": pd.date_range("2026-11-01", periods=n, freq="h", tz="UTC"),
+            "y_true": y,
+            "prod_champion": y + err_prod,
+        }
+    )
+    rows = []
+    prod_mae = float(err_prod.mean())
+    for arm, gain in gains_by_arm.items():
+        oof[arm] = y + (err_prod - gain)
+        mae = float(np.abs(err_prod - gain).mean())
+        rows.append(
+            {
+                "city_id": "bangkok",
+                "horizon_h": 6,
+                "arm_name": arm,
+                "prod_champ_name": "ridge",
+                "prod_champ_mae": prod_mae,
+                "cv_mae": mae,
+                "delta_vs_prod_mae": mae - prod_mae,
+                "delta_vs_prod_f1_37_5": 0.0,
+                "aci_coverage_90": 0.9,
+            }
+        )
+    return pd.DataFrame(rows), oof
+
+
+def test_recommend_per_city_rejects_one_fold_luck_and_keeps_consistent_gain() -> None:
+    rng = np.random.default_rng(7)
+    fold_ids = np.repeat([1, 2, 3], 240)
+    n = fold_ids.size
+    gains = {
+        # Consistent 0.3 ug/m^3 gain in every fold.
+        "steady": 0.3 + rng.normal(0, 0.2, n),
+        # Larger average gain, but it all comes from one fold (loses folds 1 and 2).
+        "lucky": np.where(fold_ids == 3, 1.5, -0.1) + rng.normal(0, 0.2, n),
+        # Clearly worse.
+        "bad": -0.5 + rng.normal(0, 0.2, n),
+    }
+    detail, oof = _synthetic_city_tables(gains, fold_ids, rng)
+    recs = recommend_per_city(detail, oof, n_boot=500)
+
+    assert list(recs.columns) == list(RECOMMENDATION_COLUMNS)
+    row = recs.iloc[0]
+    assert row["n_arms_compared"] == 3
+    assert row["p_threshold"] == pytest.approx(0.05 / 3)
+    assert row["best_arm"] == "lucky" and row["gain_mae"] > 0.3
+    assert row["best_arm_folds_won"] == 1 and "folds 1/3" in row["best_arm_blocked_by"]
+    assert row["confirmed_arm"] == "steady"
+    assert row["recommendation"] == "steady"
+    assert row["confirmed_p_value"] < row["p_threshold"]
+
+    # The same steady gain below the materiality floor is not adopted.
+    recs_floor = recommend_per_city(detail, oof, min_gain_mae=0.5, n_boot=500)
+    assert recs_floor.iloc[0]["recommendation"] == "keep_production"
+
+    # An F1@37.5 drop beyond the guard blocks adoption.
+    detail_f1 = detail.assign(delta_vs_prod_f1_37_5=-0.05)
+    recs_f1 = recommend_per_city(detail_f1, oof, n_boot=500)
+    assert recs_f1.iloc[0]["recommendation"] == "keep_production"
+    assert "dF1" in recs_f1.iloc[0]["best_arm_blocked_by"]
+
+
+def _summary(ready: dict[int, list[str]]) -> pd.DataFrame:
+    rows = [
+        {"horizon_h": h, "arm_name": arm, "promotion_ready": arm in ready.get(h, [])}
+        for h in (6, 24)
+        for arm in ("a", "b")
+    ]
+    return pd.DataFrame(rows)
+
+
+def _recs(gains: list[float], adopted: list[bool]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "city_id": [f"c{i}" for i in range(len(gains))],
+            "horizon_h": 6,
+            "gain_mae": gains,
+            "recommendation": ["a" if ok else "keep_production" for ok in adopted],
+        }
+    )
+
+
+def test_decide_verdict_requires_confirmed_gains_for_per_city() -> None:
+    none_ready = _summary({})
+    naive_only = _recs([0.12, 0.08, -0.1], [False, False, False])
+
+    v = decide_verdict(none_ready, naive_only, horizons=(6, 24))
+    assert v["verdict"] == "NO_GO"
+    assert v["n_naive_gains"] == 2 and v["n_confirmed"] == 0
+    assert "2 naive best-of-arm gains" in v["reason"]
+
+    v = decide_verdict(none_ready, _recs([0.12, 0.08], [True, False]), horizons=(6, 24))
+    assert v["verdict"] == "PER_CITY_ONLY" and len(v["per_city_adopt"]) == 1
+
+    v = decide_verdict(_summary({6: ["a"]}), naive_only, horizons=(6, 24))
+    assert v["verdict"] == "CONDITIONAL_GO"
+    assert v["promotion_ready_by_horizon"] == {"6": ["a"], "24": []}
+
+    v = decide_verdict(_summary({6: ["a", "b"], 24: ["b"]}), naive_only, horizons=(6, 24))
+    assert v["verdict"] == "GO_PROMOTE" and v["recommended_arms_all_horizons"] == ["b"]
+
+    v = decide_verdict(
+        _summary({6: ["a"], 24: ["a"]}), naive_only, horizons=(6, 24), synthetic=True
+    )
+    assert v["verdict"] == "HOLD_SYNTHETIC_DATA"
