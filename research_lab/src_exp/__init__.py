@@ -25,11 +25,13 @@ from .gpu_models import (
     detect_gpu,
     evaluate_multicity_pooled,
 )
+from .improve import ImprovementResult, run_improvement_study
 from .models_exp import build_experimental_specs
 
 __all__ = [
     "CatBoostForecaster",
     "ExperimentSpec",
+    "ImprovementResult",
     "LightGBMDeltaForecaster",
     "PyTorchTimeSeriesForecaster",
     "RidgeResidualHybridForecaster",
@@ -47,6 +49,7 @@ __all__ = [
     "load_city_dataset",
     "run_7city_ablation",
     "run_benchmark",
+    "run_improvement_study",
     "setup_workspace",
     "sync_hf_dataset_snapshot",
     "sync_results_to_drive",
