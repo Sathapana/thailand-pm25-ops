@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -34,6 +35,7 @@ from typing import Any
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+from joblib import Parallel, delayed
 from scipy.optimize import nnls
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
@@ -61,7 +63,12 @@ from pm25_ops.modeling.train import (
 from .ablation import compute_oof_aci_coverage_90
 from .drive_sync import WorkspacePaths, sync_results_to_drive
 from .eval_harness import THAI_PCD_RED_LIMIT, _binary_f1_at, load_city_dataset
-from .gpu_models import _chronological_tail_split, build_multicity_pooled_dataset
+from .gpu_models import (
+    _chronological_tail_split,
+    _is_gpu_runtime_error,
+    build_multicity_pooled_dataset,
+    detect_gpu,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +110,11 @@ IMPROVE_SUMMARY_COLUMNS: tuple[str, ...] = (
     "mean_delta_f1_37_5",
     "mean_aci_cov_90",
     "mean_aci_width_90",
+    "fleet_folds_won",
+    "n_folds",
+    "fleet_p_value",
+    "p_threshold",
+    "blocked_by",
     "promotion_ready",
 )
 
@@ -115,6 +127,7 @@ NEW_POOLED_ARMS: tuple[str, ...] = (
     "pooled_ridge_log_recency",
     "pooled_hybrid_log_recency",
 )
+GPU_ARMS: tuple[str, ...] = ("pooled_hybrid_xgb_bag",)
 ENSEMBLE_ARMS: tuple[str, ...] = ("online_select", "stacked_ensemble")
 
 # Columns holding PM2.5 *levels* (log1p-transformed in log mode). Signed deltas, spreads
@@ -396,6 +409,176 @@ class LogRidgeLGBMHybrid:
         return self._combine(self.ridge_, self.booster_, X, self.shrinkage_)
 
 
+# Residual-stage search space for :class:`RidgeXGBBagHybrid`. Each config is early-stopped
+# on the inner tail, so the grid is cheap on a CUDA GPU (one L4 fits all configs in seconds).
+DEFAULT_XGB_GRID: tuple[dict[str, Any], ...] = (
+    {"max_depth": 3, "min_child_weight": 20.0},
+    {"max_depth": 5, "min_child_weight": 20.0},
+    {"max_depth": 5, "min_child_weight": 80.0},
+    {"max_depth": 7, "min_child_weight": 40.0},
+    {"max_depth": 7, "min_child_weight": 160.0},
+    {"max_depth": 9, "min_child_weight": 80.0},
+)
+
+
+class RidgeXGBBagHybrid:
+    """Recency-weighted pooled Ridge + a tuned, bagged XGBoost residual stage.
+
+    Built to use a CUDA GPU (``device="cuda"``) for work that is too slow to justify on
+    CPU in every fold: on a chronological inner tail it early-stops every config in
+    ``param_grid`` and picks the config and a residual shrinkage weight by MAE in
+    ug/m^3; then it refits Ridge on all rows and averages ``n_bags`` boosters with
+    different seeds (row/column subsampling), which lowers the variance of the residual
+    stage on a short history. Falls back to CPU when CUDA is missing or fails.
+    """
+
+    accepts_dataframe = True
+
+    def __init__(
+        self,
+        ridge_kwargs: dict[str, Any],
+        *,
+        use_gpu: bool = False,
+        n_bags: int = 5,
+        param_grid: Sequence[dict[str, Any]] = DEFAULT_XGB_GRID,
+        xgb_params: dict[str, Any] | None = None,
+        val_fraction: float = 0.15,
+        shrinkage_grid: Sequence[float] = (0.0, 0.25, 0.5, 0.75, 1.0),
+        early_stopping_rounds: int = 50,
+        n_threads: int = -1,
+        seed: int = 42,
+    ) -> None:
+        self.ridge_kwargs = dict(ridge_kwargs)
+        self.feature_cols = list(self.ridge_kwargs["feature_cols"])
+        self.use_gpu = bool(use_gpu)
+        self.n_bags = max(1, int(n_bags))
+        self.param_grid = tuple(dict(c) for c in param_grid) or ({},)
+        self.val_fraction = float(val_fraction)
+        self.shrinkage_grid = tuple(float(x) for x in shrinkage_grid)
+        self.early_stopping_rounds = int(early_stopping_rounds)
+        self.n_threads = int(n_threads)
+        self.seed = int(seed)
+        self.xgb_params: dict[str, Any] = {
+            "objective": "reg:pseudohubererror",
+            "huber_slope": 5.0,
+            "n_estimators": 2000,
+            "learning_rate": 0.03,
+            "subsample": 0.8,
+            "colsample_bytree": 0.8,
+            "reg_lambda": 10.0,
+            "tree_method": "hist",
+            "verbosity": 0,
+        }
+        if xgb_params:
+            self.xgb_params.update(xgb_params)
+        self.ridge_: WeightedPooledRidge | None = None
+        self.boosters_: list[Any] = []
+        self.config_: dict[str, Any] = dict(self.param_grid[0])
+        self.n_estimators_: int = 300
+        self.shrinkage_: float = 0.5
+        self.device_: str = "cuda" if self.use_gpu else "cpu"
+
+    def _make(self, config: dict[str, Any], *, seed: int, n_estimators: int | None) -> Any:
+        import xgboost as xgb  # type: ignore[import-not-found]
+
+        params = {**self.xgb_params, **config, "random_state": seed, "device": self.device_}
+        if self.device_ == "cpu":
+            params["n_jobs"] = self.n_threads
+        if n_estimators is not None:
+            params["n_estimators"] = int(n_estimators)
+        else:
+            params["early_stopping_rounds"] = self.early_stopping_rounds
+        return xgb.XGBRegressor(**params)
+
+    def _fit_one(self, build: Any, *args: Any, **kwargs: Any) -> Any:
+        mdl = build()
+        try:
+            mdl.fit(*args, verbose=False, **kwargs)
+        except Exception as exc:  # pragma: no cover - needs a broken CUDA runtime
+            if self.device_ != "cuda" or not _is_gpu_runtime_error(exc):
+                raise
+            logger.warning("XGBoost CUDA failed (%s); RidgeXGBBagHybrid falls back to CPU.", exc)
+            self.device_ = "cpu"
+            mdl = build()
+            mdl.fit(*args, verbose=False, **kwargs)
+        return mdl
+
+    @staticmethod
+    def _predict(mdl: Any, X: np.ndarray) -> np.ndarray:
+        with warnings.catch_warnings():
+            # Host-memory inputs on a CUDA booster trigger a harmless device-mismatch notice.
+            warnings.filterwarnings("ignore", message=".*mismatched devices.*")
+            return np.asarray(mdl.predict(X), dtype=float)
+
+    def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray) -> RidgeXGBBagHybrid:
+        work = (
+            X.assign(**{TARGET_COL: np.asarray(y, dtype=float)})
+            .sort_values("forecast_issue_time_utc", kind="mergesort")
+            .reset_index(drop=True)
+        )
+        y_all = work[TARGET_COL].to_numpy(float)
+        tr_idx, va_idx = _chronological_tail_split(
+            work, val_fraction=self.val_fraction, min_rows=200
+        )
+        if va_idx.size > 0:
+            tr, va = work.iloc[tr_idx], work.iloc[va_idx]
+            ridge = WeightedPooledRidge(**self.ridge_kwargs).fit(tr, y_all[tr_idx])
+            cols = ridge.kept_feature_cols_
+            X_tr = tr[cols].to_numpy(dtype=np.float32)
+            X_va = va[cols].to_numpy(dtype=np.float32)
+            base_tr = ridge.predict_model_space(tr)
+            base_va = ridge.predict_model_space(va)
+            r_tr = ridge.to_model_space(y_all[tr_idx]) - base_tr
+            r_va = ridge.to_model_space(y_all[va_idx]) - base_va
+            w_tr = ridge.sample_weights(tr)
+            y_va = y_all[va_idx]
+            best = (math.inf, 0, self.shrinkage_, self.n_estimators_)
+            for k, cfg in enumerate(self.param_grid):
+                mdl = self._fit_one(
+                    lambda cfg=cfg: self._make(cfg, seed=self.seed, n_estimators=None),
+                    X_tr,
+                    r_tr,
+                    sample_weight=w_tr,
+                    eval_set=[(X_va, r_va)],
+                )
+                raw_best = getattr(mdl, "best_iteration", None)
+                n_best = int(raw_best) + 1 if raw_best is not None else self.n_estimators_
+                resid_va = self._predict(mdl, X_va)
+                for s_ in self.shrinkage_grid:
+                    pred = ridge.from_model_space(base_va + s_ * resid_va)
+                    mae = float(np.mean(np.abs(pred - y_va)))
+                    if mae < best[0] - 1e-12:
+                        best = (mae, k, s_, n_best)
+            _, k_best, self.shrinkage_, self.n_estimators_ = best
+            self.config_ = dict(self.param_grid[k_best])
+
+        self.ridge_ = WeightedPooledRidge(**self.ridge_kwargs).fit(work, y_all)
+        cols = self.ridge_.kept_feature_cols_
+        X_all = work[cols].to_numpy(dtype=np.float32)
+        r_all = self.ridge_.to_model_space(y_all) - self.ridge_.predict_model_space(work)
+        w_all = self.ridge_.sample_weights(work)
+        self.boosters_ = [
+            self._fit_one(
+                lambda b=b: self._make(
+                    self.config_, seed=self.seed + b, n_estimators=self.n_estimators_
+                ),
+                X_all,
+                r_all,
+                sample_weight=w_all,
+            )
+            for b in range(self.n_bags)
+        ]
+        return self
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        if self.ridge_ is None or not self.boosters_:
+            raise RuntimeError("RidgeXGBBagHybrid must be fitted before predict().")
+        X_mat = X[self.ridge_.kept_feature_cols_].to_numpy(dtype=np.float32)
+        resid = np.mean([self._predict(b, X_mat) for b in self.boosters_], axis=0)
+        z = self.ridge_.predict_model_space(X) + self.shrinkage_ * resid
+        return self.ridge_.from_model_space(z)
+
+
 def fit_convex_weights(
     pred_matrix: np.ndarray, y_true: np.ndarray, shrinkage: float = 0.2
 ) -> np.ndarray:
@@ -510,6 +693,10 @@ def _new_arm_factories(
     target_city_weight: float,
     include_hybrid: bool,
     lgbm_params: dict[str, Any] | None,
+    include_xgb_bag: bool = False,
+    use_gpu: bool = False,
+    xgb_bags: int = 5,
+    inner_threads: int = -1,
 ) -> dict[str, Any]:
     recency = {
         "half_life_days": half_life_days,
@@ -524,8 +711,17 @@ def _new_arm_factories(
         ),
     }
     if include_hybrid:
+        hybrid_params = {"n_jobs": inner_threads, **(lgbm_params or {})}
         factories["pooled_hybrid_log_recency"] = lambda: LogRidgeLGBMHybrid(
-            {"feature_cols": pooled_cols, "log_target": True, **recency}, lgbm_params=lgbm_params
+            {"feature_cols": pooled_cols, "log_target": True, **recency},
+            lgbm_params=hybrid_params,
+        )
+    if include_xgb_bag:
+        factories["pooled_hybrid_xgb_bag"] = lambda: RidgeXGBBagHybrid(
+            {"feature_cols": pooled_cols, **recency},
+            use_gpu=use_gpu,
+            n_bags=xgb_bags,
+            n_threads=inner_threads,
         )
     return factories
 
@@ -550,6 +746,10 @@ def evaluate_city_horizon(
     aci_gamma: float = 0.05,
     include_hybrid: bool = True,
     lgbm_params: dict[str, Any] | None = None,
+    include_xgb_bag: bool = False,
+    use_gpu: bool = False,
+    xgb_bags: int = 5,
+    inner_threads: int = -1,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], pd.DataFrame]:
     """Score production candidates and Round-4 arms for one ``(city, horizon)``.
 
@@ -636,6 +836,10 @@ def evaluate_city_horizon(
             target_city_weight=target_city_weight,
             include_hybrid=include_hybrid,
             lgbm_params=lgbm_params,
+            include_xgb_bag=include_xgb_bag,
+            use_gpu=use_gpu,
+            xgb_bags=xgb_bags,
+            inner_threads=inner_threads,
         )
         aligned = True
         fold_frames: list[tuple[pd.DataFrame, pd.DataFrame]] = []
@@ -684,6 +888,7 @@ def evaluate_city_horizon(
     detail_rows: list[dict[str, Any]] = []
     families = {
         **{a: "pooled_reweighted" for a in new_arms},
+        **{a: "pooled_gpu" for a in GPU_ARMS},
         **{a: "ensemble" for a in ENSEMBLE_ARMS},
     }
     for arm in [*new_arms, *ENSEMBLE_ARMS]:
@@ -730,31 +935,109 @@ def _nanmean(s: pd.Series) -> float:
     return float(v.mean()) if v.size else float("nan")
 
 
-def summarize_improvement(detail_df: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate per-city rows and apply the promotion gates.
+def _fleet_evidence(
+    oof_h: pd.DataFrame,
+    arm: str,
+    *,
+    block_len: int,
+    n_boot: int,
+    seed: int,
+) -> tuple[int, int, float]:
+    """``(folds_won, n_folds, p_value)`` of ``arm`` vs production across all cities.
 
-    ``promotion_ready`` needs a >= 70% city win rate, a negative mean MAE delta, an
-    Orange-alert F1@37.5 that does not drop by more than 0.02 and ACI 90% coverage >= 0.85.
+    Per hour, the loss difference ``|err_prod| - |err_arm|`` is averaged over the cities
+    observed at that hour, which keeps the cross-city correlation of the same haze episode
+    inside one observation; the hourly series is then block-bootstrapped. A fold is won
+    when the city-averaged fold-level gain is positive.
+    """
+    if oof_h.empty or arm not in oof_h.columns:
+        return 0, 0, 1.0
+    y = oof_h["y_true"].to_numpy(dtype=float)
+    p_arm = oof_h[arm].to_numpy(dtype=float)
+    p_prod = oof_h["prod_champion"].to_numpy(dtype=float)
+    ok = np.isfinite(y) & np.isfinite(p_arm) & np.isfinite(p_prod)
+    frame = pd.DataFrame(
+        {
+            "city_id": oof_h["city_id"].to_numpy()[ok],
+            "fold_id": oof_h["fold_id"].to_numpy()[ok],
+            "target_time_utc": oof_h["target_time_utc"].to_numpy()[ok],
+            "diff": (np.abs(y - p_prod) - np.abs(y - p_arm))[ok],
+        }
+    )
+    if frame.empty:
+        return 0, 0, 1.0
+    per_fold = frame.groupby(["fold_id", "city_id"])["diff"].mean().groupby("fold_id").mean()
+    hourly = frame.groupby("target_time_utc", sort=True)["diff"].mean().to_numpy(dtype=float)
+    p_val = paired_block_bootstrap_pvalue(hourly, block_len=block_len, n_boot=n_boot, seed=seed)
+    return int((per_fold > 0.0).sum()), int(per_fold.size), p_val
+
+
+def summarize_improvement(
+    detail_df: pd.DataFrame,
+    oof_df: pd.DataFrame | None,
+    *,
+    min_gain_mae: float = MIN_GAIN_MAE,
+    alpha: float = PER_CITY_ALPHA,
+    min_fold_win_frac: float = MIN_FOLD_WIN_FRAC,
+    block_hours: int = BOOTSTRAP_BLOCK_HOURS,
+    n_boot: int = BOOTSTRAP_REPS,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Aggregate per-city rows and apply the fleet-wide promotion gate.
+
+    The verdict picks the best of every ``(arm, horizon)`` on the same folds that score
+    it, so ``promotion_ready`` requires evidence that survives that selection:
+
+    * city win rate ``>= MIN_WIN_RATE`` (70%);
+    * mean MAE gain over the production champions ``>= min_gain_mae`` (the same
+      materiality floor as a per-city switch, not merely a negative sign);
+    * the city-averaged gain is positive in at least ``min_fold_win_frac`` of the folds;
+    * a paired block bootstrap of the city-averaged hourly loss difference rejects
+      "no improvement" at ``alpha / n_tests``, where ``n_tests`` is the number of
+      ``(arm, horizon)`` rows compared (Bonferroni);
+    * Orange-alert F1@37.5 drops by no more than ``MAX_F1_DROP`` and ACI 90% coverage
+      is at least ``MIN_ACI_COVERAGE``.
+
+    ``blocked_by`` lists every gate a row failed; without ``oof_df`` nothing can pass.
     """
     if detail_df.empty:
         return pd.DataFrame(columns=list(IMPROVE_SUMMARY_COLUMNS))
+    groups = list(detail_df.groupby(["horizon_h", "arm_name", "arm_family"], sort=True))
+    p_threshold = float(alpha) / max(1, len(groups))
     rows: list[dict[str, Any]] = []
-    for (h, arm, family), grp in detail_df.groupby(
-        ["horizon_h", "arm_name", "arm_family"], sort=True
-    ):
+    for (h, arm, family), grp in groups:
         n = int(len(grp))
         n_beat = int(grp["beats_prod_mae"].astype(bool).sum())
         win = n_beat / n if n else float("nan")
         mean_delta = _nanmean(grp["delta_vs_prod_mae"])
         d_f1 = _nanmean(grp["delta_vs_prod_f1_37_5"])
         cov = _nanmean(grp["aci_coverage_90"])
-        ready = bool(
-            win >= MIN_WIN_RATE
-            and np.isfinite(mean_delta)
-            and mean_delta < 0.0
-            and (not np.isfinite(d_f1) or d_f1 >= -MAX_F1_DROP)
-            and (not np.isfinite(cov) or cov >= MIN_ACI_COVERAGE)
-        )
+        if oof_df is not None and not oof_df.empty:
+            oof_h = oof_df[(oof_df["horizon_h"] == h) & oof_df["city_id"].isin(set(grp["city_id"]))]
+            won, n_folds, p_val = _fleet_evidence(
+                oof_h,
+                str(arm),
+                block_len=max(int(block_hours), 2 * int(h)),
+                n_boot=n_boot,
+                seed=seed,
+            )
+        else:
+            won, n_folds, p_val = 0, 0, 1.0
+
+        blocked: list[str] = []
+        if not win >= MIN_WIN_RATE:
+            blocked.append(f"win={n_beat}/{n}")
+        if not (np.isfinite(mean_delta) and mean_delta <= -min_gain_mae):
+            blocked.append(f"gain={-mean_delta:+.3f}<{min_gain_mae:g}")
+        if n_folds == 0 or won < math.ceil(min_fold_win_frac * n_folds - 1e-9):
+            blocked.append(f"folds {won}/{n_folds}")
+        if not p_val < p_threshold:
+            blocked.append(f"p={p_val:.3f}>={p_threshold:.4f}")
+        if np.isfinite(d_f1) and d_f1 < -MAX_F1_DROP:
+            blocked.append(f"dF1={d_f1:+.3f}")
+        if np.isfinite(cov) and cov < MIN_ACI_COVERAGE:
+            blocked.append(f"aci={cov:.3f}")
+
         deltas = pd.to_numeric(grp["delta_vs_prod_mae"], errors="coerce")
         rows.append(
             {
@@ -773,7 +1056,12 @@ def summarize_improvement(detail_df: pd.DataFrame) -> pd.DataFrame:
                 "mean_delta_f1_37_5": d_f1,
                 "mean_aci_cov_90": cov,
                 "mean_aci_width_90": _nanmean(grp["aci_mean_width_90"]),
-                "promotion_ready": ready,
+                "fleet_folds_won": won,
+                "n_folds": n_folds,
+                "fleet_p_value": p_val,
+                "p_threshold": p_threshold,
+                "blocked_by": "; ".join(blocked),
+                "promotion_ready": not blocked,
             }
         )
     return pd.DataFrame(rows)[list(IMPROVE_SUMMARY_COLUMNS)].reset_index(drop=True)
@@ -949,7 +1237,9 @@ def decide_verdict(
     * ``CONDITIONAL_GO``: some arm is ``promotion_ready`` on at least one horizon.
     * ``PER_CITY_ONLY``: no fleet-wide pass, but at least one ``(city, horizon)`` has a
       ``confirmed_arm`` (gain that survives the fold and selection-corrected tests).
-    * ``NO_GO``: otherwise. Naive best-of-arms gains alone never earn ``PER_CITY_ONLY``.
+    * ``NO_GO``: otherwise. Naive best-of-arms gains alone never earn ``PER_CITY_ONLY``,
+      and ``promotion_ready`` (see :func:`summarize_improvement`) already carries the
+      fleet-wide materiality, fold and selection-corrected bootstrap checks.
     """
     hs = [int(h) for h in horizons]
     ready_by_h: dict[str, list[str]] = {}
@@ -963,6 +1253,14 @@ def decide_verdict(
         else pd.DataFrame(columns=list(RECOMMENDATION_COLUMNS))
     )
     adopt = recs[recs["recommendation"] != "keep_production"]
+    old_gate = summary_df[
+        (pd.to_numeric(summary_df["win_rate_mae"], errors="coerce") >= MIN_WIN_RATE)
+        & (pd.to_numeric(summary_df["mean_delta_mae"], errors="coerce") < 0.0)
+        & ~summary_df["promotion_ready"].astype(bool)
+    ]
+    fleet_rejected = [
+        f"{r.arm_name} +{int(r.horizon_h)}h ({r.blocked_by})" for r in old_gate.itertuples()
+    ]
     naive = recs[pd.to_numeric(recs["gain_mae"], errors="coerce") >= MIN_GAIN_MAE]
     unconfirmed = int(len(naive)) - int(len(adopt))
 
@@ -985,10 +1283,15 @@ def decide_verdict(
     else:
         verdict = "NO_GO"
         reason = "No arm passes the fleet-wide gate and no per-city gain survives the checks"
+        if fleet_rejected:
+            reason += (
+                f"; {len(fleet_rejected)} arm/horizon(s) met the bare win-rate rule but were "
+                f"rejected: {', '.join(fleet_rejected)}"
+            )
         if unconfirmed > 0:
             reason += (
-                f" ({unconfirmed} naive best-of-arm gains >= {MIN_GAIN_MAE:g} ug/m^3 were "
-                "rejected as selection noise)"
+                f"; {unconfirmed} naive per-city best-of-arm gains >= {MIN_GAIN_MAE:g} ug/m^3 "
+                "were rejected as selection noise"
             )
         reason += "."
     return {
@@ -999,6 +1302,7 @@ def decide_verdict(
         "n_pairs": int(len(recs)),
         "n_naive_gains": int(len(naive)),
         "n_confirmed": int(len(adopt)),
+        "fleet_rejected": fleet_rejected,
         "per_city_adopt": adopt.reset_index(drop=True),
     }
 
@@ -1013,6 +1317,53 @@ class ImprovementResult:
     recommendations: pd.DataFrame
     oof: pd.DataFrame
     skipped: list[str]
+    compute: dict[str, Any] = field(default_factory=dict)
+
+
+def _evaluate_task(
+    processed_dir: str,
+    city: str,
+    horizon_h: int,
+    pooled_input: pd.DataFrame | None,
+    kwargs: dict[str, Any],
+) -> tuple[str, int, Any]:
+    """Worker for one ``(city, horizon)``; returns the result or the ``ValueError`` text."""
+    raw_df = load_city_dataset(Path(processed_dir), city)
+    try:
+        return (
+            city,
+            horizon_h,
+            evaluate_city_horizon(
+                raw_df, pooled_input, city_id=city, horizon_h=horizon_h, **kwargs
+            ),
+        )
+    except ValueError as exc:
+        return city, horizon_h, str(exc)
+
+
+def resolve_compute(n_jobs: int | None = -1, use_gpu: bool | None = None) -> dict[str, Any]:
+    """Resolve worker count and GPU use for :func:`run_improvement_study`.
+
+    ``n_jobs=-1`` (or ``None``) uses every CPU core; ``use_gpu=None`` enables CUDA when
+    :func:`gpu_models.detect_gpu` finds a GPU and ``xgboost`` is importable.
+    """
+    gpu = detect_gpu()
+    cores = int(os.cpu_count() or 1)
+    workers = cores if n_jobs in (None, -1) else max(1, int(n_jobs))
+    try:
+        import xgboost  # type: ignore[import-not-found]  # noqa: F401
+
+        has_xgb = True
+    except ImportError:
+        has_xgb = False
+    gpu_ok = bool(gpu.get("has_cuda")) and has_xgb
+    return {
+        "n_jobs": workers,
+        "cpu_count": cores,
+        "use_gpu": gpu_ok if use_gpu is None else bool(use_gpu) and has_xgb,
+        "has_xgboost": has_xgb,
+        "gpu_name": gpu.get("device_name"),
+    }
 
 
 def run_improvement_study(
@@ -1028,6 +1379,10 @@ def run_improvement_study(
     ensemble_shrinkage: float = 0.2,
     aci_gamma: float = 0.05,
     include_hybrid: bool = True,
+    include_xgb_bag: bool = True,
+    xgb_bags: int = 5,
+    use_gpu: bool | None = None,
+    n_jobs: int | None = 1,
     lgbm_params: dict[str, Any] | None = None,
     min_target_hours: int = 24 * 21,
     min_gain_mae: float = MIN_GAIN_MAE,
@@ -1038,21 +1393,29 @@ def run_improvement_study(
 ) -> ImprovementResult:
     """Run the Round-4 improvement study over every available city and horizon.
 
+    ``(city, horizon)`` pairs are independent, so with ``n_jobs > 1`` (``-1`` = all cores)
+    they run in separate processes; each pair is seeded, so results match a serial run up
+    to floating-point noise. ``include_xgb_bag`` adds the ``pooled_hybrid_xgb_bag`` arm
+    (needs ``xgboost``), trained on CUDA when ``use_gpu`` resolves to True (``None`` =
+    auto-detect) and on CPU otherwise.
+
     With ``paths`` set, writes ``improve_detail.csv``, ``improve_summary.csv``,
     ``improve_weights.csv``, ``improve_recommendations.csv`` and ``improve_oof.parquet``
     to ``paths.results_dir`` and mirrors them to Google Drive.
     """
     processed = Path(processed_dir)
+    compute = resolve_compute(n_jobs, use_gpu)
+    if include_xgb_bag and not compute["has_xgboost"]:
+        logger.warning("xgboost is not installed; pooled_hybrid_xgb_bag is skipped.")
+        include_xgb_bag = False
     pooled_raw = build_multicity_pooled_dataset(
         processed, cities=cities, add_city_onehot=False, add_regional_features=False
     )
     city_list = sorted(pooled_raw["city_id"].astype(str).str.lower().unique())
     pooled_input = pooled_raw if len(city_list) >= 2 else None
 
-    detail_rows: list[dict[str, Any]] = []
-    weight_rows: list[dict[str, Any]] = []
-    oof_parts: list[pd.DataFrame] = []
     skipped: list[str] = []
+    tasks: list[tuple[str, int]] = []
     for city in city_list:
         raw_df = load_city_dataset(processed, city)
         n_target = (
@@ -1063,41 +1426,60 @@ def run_improvement_study(
         if n_target < min_target_hours:
             skipped.append(f"{city}: {n_target} target hours < {min_target_hours}")
             continue
-        for h in horizons:
-            try:
-                rows, w_rows, oof = evaluate_city_horizon(
-                    raw_df,
-                    pooled_input,
-                    city_id=city,
-                    horizon_h=int(h),
-                    n_splits=n_splits,
-                    warmup_folds=warmup_folds,
-                    half_life_days=half_life_days,
-                    target_city_weight=target_city_weight,
-                    ensemble_top_k=ensemble_top_k,
-                    ensemble_shrinkage=ensemble_shrinkage,
-                    aci_gamma=aci_gamma,
-                    include_hybrid=include_hybrid,
-                    lgbm_params=lgbm_params,
-                )
-            except ValueError as exc:
-                skipped.append(f"{city} +{int(h)}h: {exc}")
-                logger.warning("Skipping %s +%sh: %s", city, h, exc)
-                continue
-            for row in rows:
-                row["experiment_group"] = experiment_group
-            detail_rows.extend(rows)
-            weight_rows.extend(w_rows)
-            oof_parts.append(oof)
+        tasks.extend((city, int(h)) for h in horizons)
+
+    workers = max(1, min(int(compute["n_jobs"]), len(tasks)))
+    kwargs: dict[str, Any] = {
+        "n_splits": n_splits,
+        "warmup_folds": warmup_folds,
+        "half_life_days": half_life_days,
+        "target_city_weight": target_city_weight,
+        "ensemble_top_k": ensemble_top_k,
+        "ensemble_shrinkage": ensemble_shrinkage,
+        "aci_gamma": aci_gamma,
+        "include_hybrid": include_hybrid,
+        "lgbm_params": lgbm_params,
+        "include_xgb_bag": include_xgb_bag,
+        "use_gpu": bool(compute["use_gpu"]),
+        "xgb_bags": xgb_bags,
+        # Split the cores between workers so nested LightGBM / XGBoost threads don't fight.
+        "inner_threads": -1 if workers == 1 else max(1, int(compute["cpu_count"]) // workers),
+    }
+    if workers == 1:
+        outputs = [
+            _evaluate_task(str(processed), city, h, pooled_input, kwargs) for city, h in tasks
+        ]
+    else:
+        outputs = Parallel(n_jobs=workers, backend="loky")(
+            delayed(_evaluate_task)(str(processed), city, h, pooled_input, kwargs)
+            for city, h in tasks
+        )
+
+    detail_rows: list[dict[str, Any]] = []
+    weight_rows: list[dict[str, Any]] = []
+    oof_parts: list[pd.DataFrame] = []
+    for city, h, out in outputs:
+        if isinstance(out, str):
+            skipped.append(f"{city} +{h}h: {out}")
+            logger.warning("Skipping %s +%sh: %s", city, h, out)
+            continue
+        rows, w_rows, oof = out
+        for row in rows:
+            row["experiment_group"] = experiment_group
+        detail_rows.extend(rows)
+        weight_rows.extend(w_rows)
+        oof_parts.append(oof)
 
     detail = (
         pd.DataFrame(detail_rows, columns=list(IMPROVE_DETAIL_COLUMNS))
         .sort_values(["horizon_h", "city_id", "arm_name"], kind="mergesort")
         .reset_index(drop=True)
     )
-    summary = summarize_improvement(detail)
     weights = pd.DataFrame(weight_rows, columns=list(WEIGHT_COLUMNS))
     oof = pd.concat(oof_parts, ignore_index=True) if oof_parts else pd.DataFrame()
+    summary = summarize_improvement(
+        detail, oof, min_gain_mae=min_gain_mae, alpha=per_city_alpha, n_boot=bootstrap_reps
+    )
     recs = recommend_per_city(
         detail, oof, min_gain_mae=min_gain_mae, alpha=per_city_alpha, n_boot=bootstrap_reps
     )
@@ -1112,11 +1494,18 @@ def run_improvement_study(
             oof.to_parquet(paths.results_dir / "improve_oof.parquet", index=False)
         sync_results_to_drive(paths)
 
-    return ImprovementResult(detail, summary, weights, recs, oof, skipped)
+    compute_used = {
+        **compute,
+        "n_jobs": workers,
+        "inner_threads": kwargs["inner_threads"],
+        "xgb_bag_arm": include_xgb_bag,
+    }
+    return ImprovementResult(detail, summary, weights, recs, oof, skipped, compute_used)
 
 
 __all__ = [
     "ENSEMBLE_ARMS",
+    "GPU_ARMS",
     "IMPROVE_DETAIL_COLUMNS",
     "IMPROVE_SUMMARY_COLUMNS",
     "NEW_POOLED_ARMS",
@@ -1124,6 +1513,7 @@ __all__ = [
     "VERDICTS",
     "ImprovementResult",
     "LogRidgeLGBMHybrid",
+    "RidgeXGBBagHybrid",
     "WeightedPooledRidge",
     "combine_history",
     "decide_verdict",
@@ -1133,6 +1523,7 @@ __all__ = [
     "paired_block_bootstrap_pvalue",
     "recency_weights",
     "recommend_per_city",
+    "resolve_compute",
     "run_improvement_study",
     "summarize_improvement",
 ]

@@ -11,9 +11,11 @@ from research_lab.src_exp import drive_sync
 from research_lab.src_exp.drive_sync import setup_workspace
 from research_lab.src_exp.improve import (
     ENSEMBLE_ARMS,
+    GPU_ARMS,
     IMPROVE_DETAIL_COLUMNS,
     IMPROVE_SUMMARY_COLUMNS,
     RECOMMENDATION_COLUMNS,
+    RidgeXGBBagHybrid,
     WeightedPooledRidge,
     _FoldOOF,
     combine_history,
@@ -23,6 +25,7 @@ from research_lab.src_exp.improve import (
     paired_block_bootstrap_pvalue,
     recency_weights,
     recommend_per_city,
+    resolve_compute,
     run_improvement_study,
     summarize_improvement,
 )
@@ -152,9 +155,17 @@ def test_run_improvement_study_end_to_end(tmp_path: Path, monkeypatch: pytest.Mo
         n_splits=3,
         warmup_folds=1,
         min_target_hours=24 * 7,
+        include_xgb_bag=True,
+        xgb_bags=1,
+        use_gpu=False,
+        n_jobs=2,
+        bootstrap_reps=300,
         paths=paths,
         experiment_group="improve_smoke",
     )
+    assert res.compute["n_jobs"] == 2 and res.compute["use_gpu"] is False
+    assert res.compute["xgb_bag_arm"] is True
+    assert set(GPU_ARMS) <= set(res.detail["arm_name"])
 
     assert list(res.detail.columns) == list(IMPROVE_DETAIL_COLUMNS)
     assert list(res.summary.columns) == list(IMPROVE_SUMMARY_COLUMNS)
@@ -189,7 +200,12 @@ def test_run_improvement_study_end_to_end(tmp_path: Path, monkeypatch: pytest.Mo
         assert (paths.results_dir / name).exists()
 
     # Summary is reproducible from detail rows.
-    pd.testing.assert_frame_equal(res.summary, summarize_improvement(res.detail))
+    pd.testing.assert_frame_equal(
+        res.summary, summarize_improvement(res.detail, res.oof, n_boot=300)
+    )
+    n_tests = res.detail.groupby(["horizon_h", "arm_name"]).ngroups
+    np.testing.assert_allclose(res.summary["p_threshold"], 0.05 / n_tests)
+    assert (res.summary["promotion_ready"] == (res.summary["blocked_by"] == "")).all()
 
     # Per-city recommendations carry the selection-aware evidence.
     assert list(res.recommendations.columns) == list(RECOMMENDATION_COLUMNS)
@@ -292,7 +308,14 @@ def test_recommend_per_city_rejects_one_fold_luck_and_keeps_consistent_gain() ->
 
 def _summary(ready: dict[int, list[str]]) -> pd.DataFrame:
     rows = [
-        {"horizon_h": h, "arm_name": arm, "promotion_ready": arm in ready.get(h, [])}
+        {
+            "horizon_h": h,
+            "arm_name": arm,
+            "win_rate_mae": 0.5,
+            "mean_delta_mae": 0.1,
+            "blocked_by": "" if arm in ready.get(h, []) else "win=3/6",
+            "promotion_ready": arm in ready.get(h, []),
+        }
         for h in (6, 24)
         for arm in ("a", "b")
     ]
@@ -317,7 +340,7 @@ def test_decide_verdict_requires_confirmed_gains_for_per_city() -> None:
     v = decide_verdict(none_ready, naive_only, horizons=(6, 24))
     assert v["verdict"] == "NO_GO"
     assert v["n_naive_gains"] == 2 and v["n_confirmed"] == 0
-    assert "2 naive best-of-arm gains" in v["reason"]
+    assert "2 naive per-city best-of-arm gains" in v["reason"]
 
     v = decide_verdict(none_ready, _recs([0.12, 0.08], [True, False]), horizons=(6, 24))
     assert v["verdict"] == "PER_CITY_ONLY" and len(v["per_city_adopt"]) == 1
@@ -333,3 +356,115 @@ def test_decide_verdict_requires_confirmed_gains_for_per_city() -> None:
         _summary({6: ["a"], 24: ["a"]}), naive_only, horizons=(6, 24), synthetic=True
     )
     assert v["verdict"] == "HOLD_SYNTHETIC_DATA"
+
+
+def test_decide_verdict_reports_bare_win_rate_passes_it_rejected() -> None:
+    summary = _summary({})
+    summary.loc[(summary["horizon_h"] == 24) & (summary["arm_name"] == "b"), :] = [
+        24,
+        "b",
+        5 / 7,
+        -0.02,
+        "gain=+0.020<0.05; p=0.200>=0.0036",
+        False,
+    ]
+    v = decide_verdict(summary, _recs([0.01], [False]), horizons=(6, 24))
+    assert v["verdict"] == "NO_GO"
+    assert v["fleet_rejected"] == ["b +24h (gain=+0.020<0.05; p=0.200>=0.0036)"]
+    assert "met the bare win-rate rule" in v["reason"]
+
+
+def _fleet_tables(
+    gains_by_arm: dict[str, dict[str, np.ndarray]], fold_ids: np.ndarray, seed: int = 3
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Detail + OOF tables for several cities from exact per-hour loss gains."""
+    rng = np.random.default_rng(seed)
+    cities = sorted({c for per_city in gains_by_arm.values() for c in per_city})
+    details, oofs = [], []
+    for city in cities:
+        city_gains = {arm: per_city[city] for arm, per_city in gains_by_arm.items()}
+        detail, oof = _synthetic_city_tables(city_gains, fold_ids, rng)
+        details.append(detail.assign(city_id=city))
+        oofs.append(oof.assign(city_id=city))
+    detail = pd.concat(details, ignore_index=True).assign(
+        arm_family="test",
+        beats_prod_mae=lambda d: d["delta_vs_prod_mae"] < 0,
+        exceedance_f1_37_5=0.5,
+        aci_mean_width_90=20.0,
+    )
+    return detail, pd.concat(oofs, ignore_index=True)
+
+
+def test_fleet_gate_needs_material_consistent_and_significant_gain() -> None:
+    rng = np.random.default_rng(11)
+    fold_ids = np.repeat([1, 2, 3], 240)
+    n = fold_ids.size
+    cities = [f"c{i}" for i in range(7)]
+
+    def per_city(mean: float, noise: float = 0.2) -> dict[str, np.ndarray]:
+        return {c: mean + rng.normal(0, noise, n) for c in cities}
+
+    gains = {
+        "steady": per_city(0.3),
+        # Wins every city and fold, but by far less than the 0.05 ug/m^3 floor.
+        "tiny": per_city(0.02, noise=0.01),
+        # Big average gain that all comes from fold 3.
+        "lucky": {c: np.where(fold_ids == 3, 1.5, -0.1) + rng.normal(0, 0.2, n) for c in cities},
+    }
+    detail, oof = _fleet_tables(gains, fold_ids)
+    summary = summarize_improvement(detail, oof, n_boot=500).set_index("arm_name")
+
+    assert summary.loc["steady", "promotion_ready"]
+    assert summary.loc["steady", "fleet_folds_won"] == 3
+    assert summary.loc["steady", "fleet_p_value"] < summary.loc["steady", "p_threshold"]
+    assert summary.loc["steady", "p_threshold"] == pytest.approx(0.05 / 3)
+
+    assert summary.loc["tiny", "win_rate_mae"] == 1.0
+    assert not summary.loc["tiny", "promotion_ready"]
+    assert "gain=+0.020<0.05" in summary.loc["tiny", "blocked_by"]
+
+    assert summary.loc["lucky", "mean_delta_mae"] < -0.3
+    assert not summary.loc["lucky", "promotion_ready"]
+    assert "folds 1/3" in summary.loc["lucky", "blocked_by"]
+
+    # Without out-of-fold rows nothing can be promoted.
+    assert not summarize_improvement(detail, None)["promotion_ready"].any()
+
+
+def test_ridge_xgb_bag_hybrid_learns_residual_on_cpu() -> None:
+    pytest.importorskip("xgboost")
+    rng = np.random.default_rng(5)
+    n = 900
+    X = pd.DataFrame(
+        {
+            "forecast_issue_time_utc": pd.date_range("2026-10-01", periods=n, freq="h", tz="UTC"),
+            "city_id": "bangkok",
+            "pm2_5_current": rng.gamma(4.0, 5.0, n),
+            "wind": rng.normal(0, 1, n),
+            "fire_count": np.nan,
+        }
+    )
+    y = 0.8 * X["pm2_5_current"].to_numpy() + 6.0 * np.sin(2.0 * X["wind"].to_numpy())
+    y = y + rng.normal(0, 1.0, n)
+    cols = ["pm2_5_current", "wind", "fire_count"]
+    tr, te = slice(0, 700), slice(700, n)
+
+    model = RidgeXGBBagHybrid(
+        {"feature_cols": cols, "half_life_days": 21.0}, n_bags=2, use_gpu=False
+    ).fit(X.iloc[tr], y[tr])
+    ridge = WeightedPooledRidge(feature_cols=cols, half_life_days=21.0).fit(X.iloc[tr], y[tr])
+
+    assert model.device_ == "cpu" and len(model.boosters_) == 2
+    assert model.ridge_ is not None and "fire_count" not in model.ridge_.kept_feature_cols_
+    assert model.shrinkage_ > 0.0
+    pred = model.predict(X.iloc[te])
+    assert (pred >= 0).all()
+    mae_hybrid = float(np.mean(np.abs(pred - y[te])))
+    mae_ridge = float(np.mean(np.abs(ridge.predict(X.iloc[te]) - y[te])))
+    assert mae_hybrid < 0.8 * mae_ridge
+
+
+def test_resolve_compute_respects_overrides() -> None:
+    c = resolve_compute(3, False)
+    assert c["n_jobs"] == 3 and c["use_gpu"] is False
+    assert resolve_compute(-1, False)["n_jobs"] == resolve_compute(None, False)["cpu_count"]
